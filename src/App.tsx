@@ -293,8 +293,14 @@ type VisibleChatMessage = ChatTranscriptMessage & {
   isLiveThinking?: boolean;
 };
 
+type ChatAgent = "codex" | "claude";
+
+const claudeProjectsRoot = "/srv/agent-projects";
+
 type ChatSummary = {
   id: string;
+  /** Which coding agent owns the chat. Missing means Codex. */
+  agent?: ChatAgent;
   title: string;
   projectName: string;
   projectPath: string;
@@ -308,6 +314,7 @@ type ChatSummary = {
 type ChatDetail = {
   pendingConfirmation?: PendingConfirmation;
   id: string;
+  agent?: ChatAgent;
   title: string;
   projectName: string;
   projectPath: string;
@@ -3948,6 +3955,7 @@ export function App() {
   const [newProjectPrompt, setNewProjectPrompt] = useState("");
   const [newChatTitle, setNewChatTitle] = useState("");
   const [newChatPrompt, setNewChatPrompt] = useState("");
+  const [newAgent, setNewAgent] = useState<ChatAgent>("codex");
   const [newChatProjectPath, setNewChatProjectPath] = useState("");
   const [chatActionMode, setChatActionMode] = useState<"rename" | "fork" | null>(null);
   const [chatActionName, setChatActionName] = useState("");
@@ -4469,6 +4477,14 @@ export function App() {
   const selectedChatMessageViewMode = selectedChatId ? (chatMessageViewModes[selectedChatId] ?? defaultChatMessageViewMode) : defaultChatMessageViewMode;
   const selectedChatMessageViewMeta = chatMessageViewModeMeta(selectedChatMessageViewMode);
   const projectOptions = useMemo(() => chatIndex?.projects ?? [], [chatIndex?.projects]);
+  // Claude runs as its own user and can only work in folders under /srv/agent-projects.
+  const newChatProjectOptions = useMemo(
+    () => newAgent === "claude" ? projectOptions.filter((project) => project.projectPath.startsWith(claudeProjectsRoot + "/")) : projectOptions,
+    [newAgent, projectOptions]
+  );
+  const newChatSelectedProjectPath = [newChatProjectPath, selectedChat?.projectPath]
+    .find((candidate) => candidate && newChatProjectOptions.some((project) => project.projectPath === candidate))
+    ?? newChatProjectOptions[0]?.projectPath ?? "";
   const allProjectsCollapsed =
     projectOptions.length > 0 && projectOptions.every((project) => collapsedProjects.has(project.projectPath));
   const normalizedSidebarSearch = sidebarSearch.trim().toLowerCase();
@@ -6376,7 +6392,8 @@ export function App() {
         method: "POST",
         body: JSON.stringify({
           name,
-          prompt: newProjectPrompt.trim() || undefined
+          prompt: newProjectPrompt.trim() || undefined,
+          agent: newAgent
         })
       });
 
@@ -6417,7 +6434,7 @@ export function App() {
     }
 
     const title = newChatTitle.trim();
-    const projectPath = newChatProjectPath || selectedChat?.projectPath || projectOptions[0]?.projectPath || "";
+    const projectPath = newChatSelectedProjectPath;
 
     if (!projectPath) {
       setProjectActionError("Project folder is required");
@@ -6438,7 +6455,8 @@ export function App() {
         body: JSON.stringify({
           projectPath,
           title,
-          prompt: newChatPrompt.trim() || undefined
+          prompt: newChatPrompt.trim() || undefined,
+          agent: newAgent
         })
       });
 
@@ -9025,6 +9043,20 @@ export function App() {
                 <X size={15} />
               </button>
             </div>
+            <label>
+              <span>Agent</span>
+              <select
+                value={newAgent}
+                onChange={(event) => setNewAgent(event.currentTarget.value === "claude" ? "claude" : "codex")}
+                disabled={projectActionBusy}
+              >
+                <option value="codex">Codex</option>
+                <option value="claude">Claude</option>
+              </select>
+            </label>
+            {projectActionMode === "chat" && newAgent === "claude" && !newChatProjectOptions.length ? (
+              <p className="new-project-hint">No Claude projects yet. Start a new project with Claude first.</p>
+            ) : null}
             {projectActionMode === "project" ? (
               <>
                 <label>
@@ -9051,11 +9083,11 @@ export function App() {
                 <label>
                   <span>Project folder</span>
                   <select
-                    value={newChatProjectPath || selectedChat?.projectPath || projectOptions[0]?.projectPath || ""}
+                    value={newChatSelectedProjectPath}
                     onChange={(event) => setNewChatProjectPath(event.currentTarget.value)}
-                    disabled={projectActionBusy || !projectOptions.length}
+                    disabled={projectActionBusy || !newChatProjectOptions.length}
                   >
-                    {projectOptions.map((project) => (
+                    {newChatProjectOptions.map((project) => (
                       <option key={project.projectPath} value={project.projectPath}>
                         {project.projectName}
                       </option>
@@ -9207,6 +9239,7 @@ export function App() {
                             >
                               <span className="chat-title-row">
                                 <span className="chat-title-text">{chat.title}</span>
+                                {chat.agent === "claude" ? <span className="chat-agent-badge">Claude</span> : null}
                                 {hasUnread ? <span className="chat-unread-dot" aria-label="Unread completed response" /> : null}
                               </span>
                               <span className="chat-meta">

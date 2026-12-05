@@ -26,7 +26,17 @@ import { ConfirmationDecisions, confirmationForChat } from "./confirmations.js";
 import { ConfirmationTable } from "./confirmationTable.js";
 import { startConfirmationInbox } from "./confirmationInbox.js";
 import { isQueueOrder } from "../shared/queueOrder.js";
-import { clearSessionCache, getChat, listChats } from "./codexSessions.js";
+import { clearSessionCache, getChat as getCodexChat, listChats as listCodexChats } from "./codexSessions.js";
+import {
+  claudeProjectsRoot,
+  createClaudeChat,
+  getClaudeChat,
+  isClaudeChatId,
+  isInsideClaudeProjects,
+  listClaudeChats,
+  renameClaudeChat,
+  shareWithClaude
+} from "./claudeChats.js";
 import { getCachedCodexUsage, refreshCodexUsage } from "./codexUsage.js";
 import { transcribeAudioWithOpenAI } from "./audioTranscription.js";
 import { controlRoomLed } from "./controlRoomLed.js";
@@ -44,7 +54,7 @@ import { ensureRemoteSkill } from "./remoteSkill.js";
 import { promptInputSource } from "./remotePromptContext.js";
 import { forkChatSession, renameChatSession } from "./sessionForker.js";
 import { listActiveSessionRuns, recordSessionRunTerminal } from "./sessionActivity.js";
-import type { BridgeEvent, BridgeState, ChatMessageViewMode, CodexRunJob, CodexRunSettings, ShortcutInstructionFile, UploadedPromptFile } from "./types.js";
+import type { BridgeEvent, BridgeState, ChatMessageViewMode, ChatProjectGroup, ChatSummary, CodexRunJob, CodexRunSettings, ShortcutInstructionFile, UploadedPromptFile } from "./types.js";
 import {
   countPushSubscriptions,
   getPushPublicKey,
@@ -204,6 +214,58 @@ type ChatStartTask = {
 
 const chatStartTasks = new Map<string, ChatStartTask>();
 const maxChatStartTasks = 40;
+
+/** Codex and Claude chats together, grouped by project folder, newest first. */
+async function listChats(): Promise<{ projects: ChatProjectGroup[]; totalChats: number }> {
+  const [codex, claude] = await Promise.all([listCodexChats(), listClaudeChats().catch(() => [] as ChatSummary[])]);
+  if (!claude.length) return codex;
+  const groups = new Map(codex.projects.map((group) => [group.projectPath, { ...group, chats: [...group.chats] }]));
+  for (const chat of claude) {
+    const group = groups.get(chat.projectPath);
+    if (group) {
+      group.chats.push(chat);
+      group.chats.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+      if (Date.parse(chat.updatedAt) > Date.parse(group.updatedAt)) group.updatedAt = chat.updatedAt;
+    } else {
+      groups.set(chat.projectPath, { projectName: chat.projectName, projectPath: chat.projectPath, updatedAt: chat.updatedAt, chats: [chat] });
+    }
+  }
+  return {
+    projects: [...groups.values()].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)),
+    totalChats: codex.totalChats + claude.length
+  };
+}
+
+function getChat(id: string, options: { detailTurns?: number; messageMode?: ChatMessageViewMode } = {}) {
+  return isClaudeChatId(id) ? getClaudeChat(id, options) : getCodexChat(id, options);
+}
+
+function requestedAgent(value: unknown): "codex" | "claude" {
+  return value === "claude" ? "claude" : "codex";
+}
+
+/** Create a Claude chat and, if there is an initial prompt, queue it as the first run. */
+async function startClaudeChat(options: { projectPath: string; title: string; prompt?: string; createDirectory?: boolean }) {
+  const chat = await createClaudeChat(options);
+  const prompt = options.prompt?.trim();
+  if (prompt) {
+    if (prompt.length > maxPromptLength) throw new Error(`Text is longer than the ${maxPromptLength} character safety limit`);
+    const summary = summarizePrompt(prompt);
+    const job = runner.enqueue({
+      chatId: chat.id,
+      projectPath: chat.projectPath,
+      text: prompt,
+      promptPreview: String(summary.promptPreview ?? ""),
+      promptHash: String(summary.promptHash ?? ""),
+      textLength: prompt.length
+    });
+    const createdAt = job.createdAt;
+    chat.messages = [{ id: `pending-${job.id}`, role: "user", kind: "user_prompt", text: prompt, createdAt }];
+    chat.lastPrompt = { text: prompt, createdAt };
+    chat.messagePage = { visibleTurns: 1, totalTurns: 1, hasMore: false };
+  }
+  return chat;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -532,6 +594,20 @@ function contentDispositionValue(disposition: "inline" | "attachment", filePath:
   );
 
   return `${disposition}; filename="${quoted}"; filename*=UTF-8''${encoded}`;
+}
+
+/**
+ * The harness writes files owner-only (UMask=0077). For a Claude chat, open an
+ * uploaded file and its upload folders to the shared agent-projects group so
+ * the claude-agent user can read the attachment.
+ */
+async function shareUploadWithClaude(chatId: string, projectPath: string, filePath: string) {
+  if (!isClaudeChatId(chatId) || !isInsideClaudeProjects(filePath)) return;
+  const project = path.resolve(projectPath);
+  for (let dir = path.dirname(filePath); dir.startsWith(`${project}${path.sep}`); dir = path.dirname(dir)) {
+    await shareWithClaude(dir, true);
+  }
+  await shareWithClaude(filePath, false);
 }
 
 function uploadRootForProject(projectPath: string, chatId: string, createdAt: Date): string {
@@ -1838,6 +1914,19 @@ app.post("/api/chats", requireControlAuth, async (req, res) => {
       return;
     }
 
+    if (requestedAgent(req.body?.agent) === "claude") {
+      if (!isInsideClaudeProjects(projectPath) || projectPath === claudeProjectsRoot) {
+        res.status(400).json({ ok: false, message: `Claude can only work in project folders inside ${claudeProjectsRoot}. Start a new Claude project instead.` });
+        return;
+      }
+      const chat = await startClaudeChat({ projectPath, title: title || path.basename(projectPath) || "Claude chat", prompt });
+      pushEvent("action", "Claude chat started", {
+        action: "chat-create-completed", route: "POST /api/chats", request: requestContext(req), chatId: chat.id, projectPath
+      });
+      res.status(201).json({ ok: true, message: prompt?.trim() ? "Claude chat started" : "Claude chat created", projectPath, projectName: chat.projectName, chat });
+      return;
+    }
+
     const projectTitle = title || path.basename(projectPath) || "New chat";
     const task = startChatInBackground({
       mode: "chat",
@@ -1878,6 +1967,27 @@ app.post("/api/projects", requireControlAuth, async (req, res) => {
   const rawName = typeof req.body?.name === "string" ? req.body.name : "";
   const title = rawName.replace(/\s+/g, " ").trim();
   const prompt = typeof req.body?.prompt === "string" ? req.body.prompt : undefined;
+
+  if (requestedAgent(req.body?.agent) === "claude") {
+    try {
+      const { folderName } = resolveNewProjectPath(rawName);
+      const projectPath = path.join(claudeProjectsRoot, folderName);
+      if (fs.existsSync(projectPath)) {
+        res.status(409).json({ ok: false, message: "Project folder already exists", root: claudeProjectsRoot, projectPath, folderName });
+        return;
+      }
+      const chat = await startClaudeChat({ projectPath, title: title || folderName, prompt, createDirectory: true });
+      pushEvent("action", "Claude project created", {
+        action: "project-create-completed", route: "POST /api/projects", request: requestContext(req), chatId: chat.id, projectPath
+      });
+      res.status(201).json({ ok: true, message: "New Claude project created", root: claudeProjectsRoot, folderName, projectPath, projectName: chat.projectName, chat });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not create Claude project";
+      pushEvent("error", message, { action: "project-create-rejected", route: "POST /api/projects", request: requestContext(req), error: describeError(error) });
+      res.status(400).json({ ok: false, message });
+    }
+    return;
+  }
 
   try {
     const { folderName, projectPath, root } = resolveNewProjectPath(rawName);
@@ -2031,7 +2141,7 @@ app.patch("/api/chats/:id", requireControlAuth, async (req, res) => {
   const title = typeof req.body?.title === "string" ? req.body.title : "";
 
   try {
-    const result = await renameChatSession(chatId, title);
+    const result = isClaudeChatId(chatId) ? { chat: await renameClaudeChat(chatId, title) } : await renameChatSession(chatId, title);
 
     pushEvent("action", "Codex chat renamed", {
       action: "chat-rename",
@@ -2063,6 +2173,11 @@ app.patch("/api/chats/:id", requireControlAuth, async (req, res) => {
 app.post("/api/chats/:id/fork", requireControlAuth, async (req, res) => {
   const chatId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
   const name = typeof req.body?.name === "string" ? req.body.name : "";
+
+  if (isClaudeChatId(chatId)) {
+    res.status(400).json({ ok: false, message: "Forking is only available for Codex chats so far." });
+    return;
+  }
 
   try {
     const result = await forkChatSession(chatId, name);
@@ -2193,6 +2308,7 @@ app.put("/api/chats/:id/files/chunk", requireControlAuth, async (req, res) => {
       res.status(400).json({ ok: false, message: "Uploaded file size did not match the expected size" });
       return;
     }
+    await shareUploadWithClaude(chatId, chat.projectPath, absolutePath);
 
     const relativePath = fs.existsSync(chat.projectPath)
       ? path.relative(chat.projectPath, absolutePath)
@@ -2316,6 +2432,7 @@ app.post("/api/chats/:id/files", requireControlAuth, async (req, res) => {
         : path.relative(path.join(os.homedir(), "codex-remote-uploads"), absolutePath);
 
       await fsp.writeFile(absolutePath, bytes, { flag: "wx" });
+      await shareUploadWithClaude(chatId, chat.projectPath, absolutePath);
 
       savedFiles.push({
         name: storedName,
@@ -2803,7 +2920,7 @@ server.on("upgrade", (request, socket, head) => {
   });
 });
 
-server.listen(port, "0.0.0.0", () => {
+server.listen(port, "127.0.0.1", () => {
   pushEvent("status", `Bridge listening on port ${port}`, {
     mode: bridge.mode,
     targetTitle

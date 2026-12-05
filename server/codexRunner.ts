@@ -18,6 +18,8 @@ import { taskNotificationSummary } from "../shared/notificationCopy.js";
 import { isQueueOrder, sameQueueOrder } from "../shared/queueOrder.js";
 import { resolveCodexCliPath } from "./codexCli.js";
 import { CodexAppServerSession, CodexRpcError } from "./codexAppServer.js";
+import { ClaudeSession } from "./claudeSession.js";
+import { claudeRunCommand, claudeSessionId, clearClaudeChatCache, isClaudeChatId } from "./claudeChats.js";
 import { restoreCompressedChat } from "./sessionArchive.js";
 import { stripRemotePromptContext, type PromptInputSource, type RemoteSkillContext } from "./remotePromptContext.js";
 import type { CodexRunJob, CodexRunSettings, CodexTranscriptStatus, UploadedPromptFile } from "./types.js";
@@ -285,7 +287,7 @@ export class CodexRunner {
   private readonly jobs = new Map<string, CodexRunJob>();
   private readonly jobTexts = new Map<string, string>();
   private readonly runningChildren = new Map<string, ChildProcessWithoutNullStreams>();
-  private readonly nativeSessions = new Map<string, CodexAppServerSession>();
+  private readonly nativeSessions = new Map<string, CodexAppServerSession | ClaudeSession>();
   private readonly steeringRequests = new Map<string, Promise<SteeringResult>>();
   private readonly stoppedJobFinalizers = new Map<
     string,
@@ -551,7 +553,7 @@ export class CodexRunner {
     item.job.steeringState = "sending";
     item.job.steeredIntoJobId = runningJob.id;
     item.job.nativeTurnId = runningJob.nativeTurnId;
-    item.job.message = "Sending input to the active Codex turn without stopping it";
+    item.job.message = `Sending input to the active ${isClaudeChatId(chatId) ? "Claude run" : "Codex turn"} without stopping it`;
     this.emit(item.job, "queued");
     const operation = (async (): Promise<SteeringResult> => {
       try {
@@ -563,7 +565,7 @@ export class CodexRunner {
         item.job.nativeTurnId = turnId;
         item.job.steeringState = session.hasConfirmedInput(item.job.id) ? "confirmed" : "accepted";
         item.job.queuePosition = undefined;
-        item.job.message = "Steering accepted by the same active Codex turn; no worker was stopped";
+        item.job.message = `Steering accepted by the same active ${isClaudeChatId(chatId) ? "Claude run" : "Codex turn"}; no worker was stopped`;
         this.refreshQueuePositions(true);
         this.emit(item.job, "steered");
         return { job: item.job, hadRunningJob: true, steered: true, activeJob: runningJob };
@@ -601,7 +603,7 @@ export class CodexRunner {
     }
 
     this.stopRequestedJobIds.add(job.id);
-    job.message = "Stop requested for this chat's Codex worker";
+    job.message = `Stop requested for this chat's ${isClaudeChatId(job.chatId) ? "Claude" : "Codex"} worker`;
     this.emit(job, "heartbeat");
 
     const finalizeStoppedJob = this.stoppedJobFinalizers.get(job.id);
@@ -677,7 +679,7 @@ export class CodexRunner {
       message: options.message
     };
 
-    job.command = [this.cliPath, ...this.argsForJob(job)];
+    job.command = this.commandForJob(job);
     this.jobs.set(id, job);
     this.jobTexts.set(id, options.text);
 
@@ -691,7 +693,7 @@ export class CodexRunner {
       kind: "prompt",
       status: "queued",
       settings: runSettings ? { ...runSettings } : undefined,
-      message: "Queued for Codex CLI on the target laptop"
+      message: `Queued for ${isClaudeChatId(options.chatId) ? "Claude" : "Codex CLI"} on the target laptop`
     });
 
     this.queue.push({ job, text: options.text });
@@ -704,6 +706,21 @@ export class CodexRunner {
 
   private argsForJob(job: CodexRunJob): string[] {
     return ["app-server", "--listen", "stdio://"];
+  }
+
+  /** Claude chats run through the claude-agent launcher; everything else is Codex. */
+  private spawnSpecForJob(job: CodexRunJob): { command: string; args: string[] } {
+    if (isClaudeChatId(job.chatId)) return claudeRunCommand(job.chatId, job.projectPath);
+    return { command: this.cliPath, args: this.argsForJob(job) };
+  }
+
+  private commandForJob(job: CodexRunJob): string[] {
+    const spec = this.spawnSpecForJob(job);
+    return [spec.command, ...spec.args];
+  }
+
+  private agentLabel(job: CodexRunJob): string {
+    return isClaudeChatId(job.chatId) ? "Claude" : "Codex CLI";
   }
 
   private processNext(): void {
@@ -727,16 +744,15 @@ export class CodexRunner {
       next.job.finishedAt = undefined;
       next.job.exitCode = undefined;
       next.job.signal = undefined;
-      const cliPath = this.cliPath;
-      const args = this.argsForJob(next.job);
-      next.job.command = [cliPath, ...args];
+      next.job.command = this.commandForJob(next.job);
+      const agent = this.agentLabel(next.job);
       next.job.message = this.simulationMode
-        ? "Simulating Codex CLI run"
+        ? `Simulating ${agent} run`
         : next.job.recoveredAfterRestart
-          ? "Resuming Codex CLI job interrupted by a service restart"
+          ? `Resuming ${agent} job interrupted by a service restart`
           : next.job.kind === "steer"
-            ? "Steering Codex CLI on target laptop"
-            : "Running Codex CLI on target laptop";
+            ? `Steering ${agent} on target laptop`
+            : `Running ${agent} on target laptop`;
       this.refreshQueuePositions(true);
       this.emit(next.job, "started");
 
@@ -762,8 +778,8 @@ export class CodexRunner {
 
   private async runJob(job: CodexRunJob, text: string): Promise<void> {
     await fs.mkdir(path.dirname(job.logPaths.stdout), { recursive: true });
-    const cliPath = this.cliPath;
-    const args = this.argsForJob(job);
+    const isClaude = isClaudeChatId(job.chatId);
+    const { command: cliPath, args } = this.spawnSpecForJob(job);
 
     if (this.simulationMode) {
       await fs.writeFile(job.logPaths.stdout, `simulation prompt for ${job.chatId}\n`, "utf8");
@@ -780,7 +796,7 @@ export class CodexRunner {
       return;
     }
 
-    await restoreCompressedChat(job.chatId);
+    if (!isClaude) await restoreCompressedChat(job.chatId);
     await new Promise<void>((resolve) => {
       const stdout = new DiagnosticLog(job.logPaths.stdout);
       const stderr = new DiagnosticLog(job.logPaths.stderr);
@@ -794,7 +810,7 @@ export class CodexRunner {
       const child = spawn(cliPath, args, {
         cwd: existsSync(job.projectPath) ? job.projectPath : os.homedir(),
         windowsHide: true,
-        env: this.remoteSkill ? { ...process.env, CODEX_REMOTE_CONNECTION_FILE: this.remoteSkill.connectionFile } : process.env,
+        env: this.remoteSkill && !isClaude ? { ...process.env, CODEX_REMOTE_CONNECTION_FILE: this.remoteSkill.connectionFile } : process.env,
         stdio: ["pipe", "pipe", "pipe"]
       });
       this.runningChildren.set(job.id, child);
@@ -874,17 +890,34 @@ export class CodexRunner {
             return;
           }
 
-          job.codexTranscript = await this.verifyCodexTranscript(job, text);
+          if (isClaude) {
+            // Claude confirms each prompt by echoing it back, and the reply came
+            // from its own result record, so there is no Codex transcript to check.
+            clearClaudeChatCache();
+            const confirmed = session.hasConfirmedInput(job.clientRequestId ?? job.id);
+            job.codexTranscript = {
+              checkedAt: new Date().toISOString(),
+              promptVisible: confirmed,
+              responseVisible: status === "completed",
+              message: status === "completed" ? "Claude replied and saved the session" : "Claude did not finish this run"
+            };
+          } else {
+            job.codexTranscript = await this.verifyCodexTranscript(job, text);
+          }
 
           if (status === "completed") {
-            const sourceMessage = source === "turn.completed" ? "Codex CLI reported turn.completed" : "Codex CLI completed";
-            job.message = job.codexTranscript.responseVisible
-              ? `${sourceMessage} and saved to Codex transcript`
-              : `${sourceMessage}; Codex transcript visibility was not fully confirmed`;
+            const sourceMessage = isClaude
+              ? "Claude completed"
+              : source === "turn.completed" ? "Codex CLI reported turn.completed" : "Codex CLI completed";
+            job.message = isClaude
+              ? sourceMessage
+              : job.codexTranscript.responseVisible
+                ? `${sourceMessage} and saved to Codex transcript`
+                : `${sourceMessage}; Codex transcript visibility was not fully confirmed`;
           } else {
             job.message = isSpecificRunMessage(job.message)
               ? job.message
-              : `Codex CLI failed with exit code ${code ?? "unknown"}`;
+              : `${this.agentLabel(job)} failed with exit code ${code ?? "unknown"}`;
           }
 
           this.emit(job, status === "completed" ? "completed" : "failed");
@@ -923,29 +956,22 @@ export class CodexRunner {
 
       this.stoppedJobFinalizers.set(job.id, finishStoppedJob);
 
-      const session = new CodexAppServerSession({
-        child,
-        threadId: job.chatId,
-        cwd: existsSync(job.projectPath) ? job.projectPath : os.homedir(),
-        settings: job.settings,
-        remoteSkill: this.remoteSkill,
-        inputSource: job.inputSource,
-        bypassSandbox: this.bypassSandbox,
-        onTurnId: (turnId) => {
+      const sessionCallbacks = {
+        onTurnId: (turnId: string) => {
           job.nativeTurnId = turnId;
           this.persistPendingState();
         },
-        onUserMessage: (clientId) => {
+        onUserMessage: (clientId: string) => {
           this.confirmSteeredInput(job.id, clientId);
         },
-        onMessage: (message, final) => {
+        onMessage: (message: string, final: boolean) => {
           if (final) {
             writeFileSync(job.logPaths.lastMessage, message, "utf8");
             job.notificationSummary = taskNotificationSummary({ response: message, prompt: job.promptPreview });
           }
           else this.updateHeartbeat(job, message);
         },
-        onComplete: (status, message) => {
+        onComplete: (status: "completed" | "failed" | "stopped", message?: string) => {
           if (message) job.message = message;
           if (status === "failed" && message && requeueWriterConflict(message)) {
             child.stdin.end();
@@ -961,9 +987,23 @@ export class CodexRunner {
             stdout.terminal({ type: status === "failed" ? "turn.failed" : "turn.stopped", error: { message: message?.slice(0, 2048) } });
             completionPromise ??= completeJob(status, status === "failed" ? 1 : null, null, "close");
           }
-          void completionPromise?.finally(() => child.stdin.end());
+          // Claude may still be finishing background work; its session closes
+          // input itself and the job settles when the process exits.
+          if (!isClaude) void completionPromise?.finally(() => child.stdin.end());
         }
-      });
+      };
+      const session = isClaude
+        ? new ClaudeSession({ child, sessionId: claudeSessionId(job.chatId), ...sessionCallbacks })
+        : new CodexAppServerSession({
+            child,
+            threadId: job.chatId,
+            cwd: existsSync(job.projectPath) ? job.projectPath : os.homedir(),
+            settings: job.settings,
+            remoteSkill: this.remoteSkill,
+            inputSource: job.inputSource,
+            bypassSandbox: this.bypassSandbox,
+            ...sessionCallbacks
+          });
       this.nativeSessions.set(job.id, session);
 
       child.stdout.on("data", (chunk: Buffer) => {
