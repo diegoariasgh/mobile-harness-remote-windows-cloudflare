@@ -3888,7 +3888,10 @@ export function App() {
       return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string").slice(0, 8) : [];
     } catch { return []; }
   });
-  const [selectedChat, setSelectedChat] = useState<ChatDetail | null>(initialChatSelection.chat);
+  const [chatDetail, setSelectedChat] = useState<ChatDetail | null>(initialChatSelection.chat);
+  // Selection can change independently of its loaded history (for example
+  // when the chat index chooses a fallback). Scope the detail before rendering.
+  const selectedChat = chatDetail?.id === selectedChatId ? chatDetail : null;
   const [chatMessageViewModes, setChatMessageViewModes] = useState<Record<string, ChatMessageViewMode>>(() =>
     readChatMessageViewModes()
   );
@@ -4391,6 +4394,7 @@ export function App() {
     });
   }, [flushCustomKeyboardDomSync, flushCustomKeyboardDraftSync]);
   const openMobileMenu = useCallback(() => {
+    setWorkOpen(false);
     composerEditorRef.current?.blur();
     setComposerExpanded(false);
     setMenuOpen(true);
@@ -4433,7 +4437,7 @@ export function App() {
     }
 
     return mergeJobsForChat(
-      chatJobs[selectedChatId] ?? [],
+      (chatJobs[selectedChatId] ?? []).filter((job) => job.chatId === selectedChatId),
       (state?.runner.recentJobs ?? []).filter((job) => job.chatId === selectedChatId)
     );
   }, [chatJobs, selectedChatId, state?.runner.recentJobs]);
@@ -5617,7 +5621,8 @@ export function App() {
       requestedMode?: ChatMessageViewMode
     ) => {
       // A skipped refresh must not invalidate the in-flight history request.
-      if (quiet && requestedTurns === undefined && loadingMoreMessagesRef.current && selectedChatIdRef.current === chatId) {
+      if (selectedChatIdRef.current !== chatId ||
+          (quiet && requestedTurns === undefined && loadingMoreMessagesRef.current)) {
         return false;
       }
       const requestId = chatDetailRequestRef.current + 1;
@@ -5626,6 +5631,7 @@ export function App() {
       const cachedDetail = getCachedChatHistory(chatId, messageMode);
       const turns = Math.max(1, requestedTurns ?? chatTurnLimitsRef.current[chatId] ?? defaultChatTurns);
       const preserveExistingMessages = quiet && requestedMode === undefined;
+      const isCurrent = () => requestId === chatDetailRequestRef.current && selectedChatIdRef.current === chatId;
 
       if (!quiet) {
         setLoadingDetail(!cachedDetail);
@@ -5635,8 +5641,9 @@ export function App() {
 
       // Cache is for foreground loads only. Applying cached detail during quiet polling causes a
       // cache-to-server transcript bounce every interval, which is visible as flicker in iOS PWAs.
-      if (!quiet && cachedDetail && cachedTurns >= turns && requestId === chatDetailRequestRef.current && selectedChatIdRef.current === chatId) {
+      if (!quiet && cachedDetail && cachedTurns >= turns && isCurrent()) {
         setSelectedChat((current) => {
+          if (!isCurrent()) return current;
           const next = mergeChatDetailPreservingOptimistic(current, cachedDetail, preserveExistingMessages);
 
           // Quiet polling is a freshness check. Do not replace the rendered chat for volatile IDs/status/metadata churn:
@@ -5657,8 +5664,12 @@ export function App() {
           `/api/chats/${encodeURIComponent(chatId)}?turns=${encodeURIComponent(String(turns))}&mode=${encodeURIComponent(messageMode)}`
         );
 
-        if (requestId !== chatDetailRequestRef.current || selectedChatIdRef.current !== chatId) {
+        if (!isCurrent()) {
           return false;
+        }
+
+        if (detail.id !== chatId) {
+          throw new Error("Chat history did not match the requested chat");
         }
 
         // The reader may have scrolled while the page was fetching. Capture the
@@ -5670,6 +5681,7 @@ export function App() {
         }
 
         setSelectedChat((current) => {
+          if (!isCurrent()) return current;
           // Quiet refreshes return a moving last-N-turn window. Keep the already-rendered
           // prefix and merge the new tail into it; dropping the first turn here changes the
           // scroll height underneath mobile Safari every time a new prompt reaches Codex.
@@ -5688,14 +5700,14 @@ export function App() {
         }
         return true;
       } catch (error) {
-        if (requestId !== chatDetailRequestRef.current || selectedChatIdRef.current !== chatId) {
+        if (!isCurrent()) {
           return false;
         }
 
         setNotice(error instanceof Error ? error.message : "Could not load chat");
         return false;
       } finally {
-        if (requestId === chatDetailRequestRef.current && selectedChatIdRef.current === chatId) {
+        if (isCurrent()) {
           setLoadingDetail(false);
         }
       }
@@ -6614,7 +6626,7 @@ export function App() {
       }
     }
     setWorkJob(options.jobId ?? null);
-    if (options.fromNotification && options.jobId) setWorkOpen(true);
+    setWorkOpen(Boolean(options.fromNotification && options.jobId));
     if (!isControlRoomTile && !isTemporaryChatId(chatId)) {
       setRecentChatIds(current => {
         const next = [chatId, ...current.filter(id => id !== chatId)].slice(0, 8);
@@ -6665,7 +6677,9 @@ export function App() {
     rememberSelectedChatId(target.chatId);
     selectChat(target.chatId, { fromNotification: true, jobId: target.jobId });
     requestChatScroll();
-    if (authenticated) void loadChatDetail(target.chatId, true).then(() => requestChatScroll());
+    if (authenticated) void loadChatDetail(target.chatId, true).then(applied => {
+      if (applied && selectedChatIdRef.current === target.chatId) requestChatScroll();
+    });
   };
 
   useEffect(() => {
@@ -6757,12 +6771,6 @@ export function App() {
   useEffect(() => {
     void refreshNotificationStatus();
   }, [refreshNotificationStatus]);
-
-  useEffect(() => {
-    if (selectedChatId && selectedChat?.id && selectedChat.id !== selectedChatId) {
-      setSelectedChat(null);
-    }
-  }, [selectedChat?.id, selectedChatId]);
 
   useEffect(() => {
     if (!selectedChatId) {

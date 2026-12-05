@@ -10,11 +10,30 @@ export type WorkJob = {
 };
 
 export function WorkTrigger(props: { pending: number; active: number; open: boolean; onOpen: () => void }) {
+  const touchStart = useRef<{ x: number; y: number } | null>(null);
+  const dragged = useRef(false);
   const cue = props.pending ? `${props.pending} need input` :
     props.active ? `${props.active} active or queued` : "Jobs & approvals";
   return <button className={`work-trigger ${props.pending ? "work-trigger-attention" : ""}`}
     type="button" aria-haspopup="dialog" aria-expanded={props.open}
-    aria-label={`Open Work inbox. ${cue}`} onClick={props.onOpen}>
+    aria-label={`Open Work inbox. ${cue}`}
+    onPointerDown={(event) => {
+      dragged.current = false;
+      touchStart.current = event.pointerType === "touch" ? { x: event.clientX, y: event.clientY } : null;
+    }}
+    onPointerMove={(event) => {
+      const start = touchStart.current;
+      if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 10) dragged.current = true;
+    }}
+    onPointerUp={() => { touchStart.current = null; }}
+    onPointerCancel={() => {
+      touchStart.current = null;
+      dragged.current = true;
+    }}
+    onClick={(event) => {
+      // Some mobile browsers still emit a click after a drag on the same button.
+      if (event.detail === 0 || !dragged.current) props.onOpen();
+    }}>
     <Inbox size={18} aria-hidden="true" />
     <span><strong>Work inbox</strong><small>{cue}</small></span>
   </button>;

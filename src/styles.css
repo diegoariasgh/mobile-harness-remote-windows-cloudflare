@@ -4830,7 +4830,13 @@ p {
     grid-row: 4;
   }
 
+  .remote-shell.is-menu-open .work-trigger {
+    visibility: hidden;
+  }
+
   .chat-workspace {
+    /* Keep workspace controls below the mobile drawer. */
+    isolation: isolate;
     min-height: 0;
     height: var(--app-height, 100dvh);
     grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
