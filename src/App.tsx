@@ -1,3 +1,4 @@
+import { TaskInbox } from "./TaskInbox";
 import {
   ArrowDown,
   ArrowUp,
@@ -87,6 +88,7 @@ import {
   type PrependScrollSnapshot,
   type PrependScrollKeeper
 } from "./chatScroll";
+import { WorkSheet, WorkTrigger, type WorkInput } from "./WorkSheet";
 import { composerInputId, readChatDraft, readChatDraftSource, writeChatDraft, writeChatDraftSource } from "./chatDrafts";
 import { notificationCopy } from "../shared/notificationCopy";
 import { clearNotificationTarget, installNotificationNavigation, readNotificationTarget, type NotificationTarget } from "./notificationNavigation";
@@ -131,6 +133,7 @@ type BridgeState = {
     mode: "full" | "single-chat";
     chatId?: string;
     chatTitle?: string;
+    visibleAfter?: string;
     projectName?: string;
     projectPath?: string;
     settings?: CodexRunSettings;
@@ -3868,6 +3871,16 @@ export function App() {
   const [state, setState] = useState<BridgeState | null>(null);
   const [chatIndex, setChatIndex] = useState<ChatIndex | null>(null);
   const [selectedChatId, setSelectedChatId] = useState<string | null>(initialChatSelection.id);
+  const [workOpen, setWorkOpen] = useState(() => !isControlRoomTile && Boolean(controlRoomParams.get("job")));
+  const [workJob, setWorkJob] = useState(() => controlRoomParams.get("job"));
+  const [workInputs, setWorkInputs] = useState<WorkInput[]>([]);
+  const [workFreshness, setWorkFreshness] = useState("Checking server…");
+  const [recentChatIds, setRecentChatIds] = useState<string[]>(() => {
+    try {
+      const value: unknown = JSON.parse(localStorage.getItem("remote-recent-chats-v1") ?? "[]");
+      return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string").slice(0, 8) : [];
+    } catch { return []; }
+  });
   const [selectedChat, setSelectedChat] = useState<ChatDetail | null>(initialChatSelection.chat);
   const [chatMessageViewModes, setChatMessageViewModes] = useState<Record<string, ChatMessageViewMode>>(() =>
     readChatMessageViewModes()
@@ -3979,7 +3992,11 @@ export function App() {
   const composerEditorRef = useRef<HTMLDivElement | null>(null);
   const composerSelectionRef = useRef<TextSelection>({ start: 0, end: 0 });
   const chatDetailRequestRef = useRef(0);
-  const sendHandledOnPointerDownRef = useRef(false);
+  const composerComposingRef = useRef(false);
+  const sendingNowRef = useRef(false);
+  const [composerComposing, setComposerComposing] = useState(false);
+  const uncertainSendsRef = useRef(new Map<string, { key: string; id: string }>());
+  const [sendFeedback, setSendFeedback] = useState<{ chatId: string; message: string } | null>(null);
   const promptReceiptClearTimerRef = useRef<number | undefined>(undefined);
   const customKeyboardExitTimerRef = useRef<number | undefined>(undefined);
   const customKeyboardDomSyncFrameRef = useRef<number | undefined>(undefined);
@@ -4594,7 +4611,7 @@ export function App() {
   );
   const firstIndexedChatId = useMemo(() => firstChatId(chatIndex), [chatIndex]);
   const selectedChatSummaryId =
-    selectedChatId && (isTemporaryChatId(selectedChatId) || chatSummaryById.has(selectedChatId)) ? selectedChatId : firstIndexedChatId;
+    selectedChatId ?? firstIndexedChatId;
   const selectedChatSummary = selectedChatSummaryId ? (chatSummaryById.get(selectedChatSummaryId) ?? null) : null;
   const selectedChatForActions = useMemo<ChatDetail | null>(() => {
     if (selectedChat) {
@@ -4881,13 +4898,60 @@ export function App() {
       }
 
       if (!response.ok) {
-        throw new Error(payload.message ?? "Request failed");
+        throw Object.assign(new Error(payload.message ?? "Request failed"), { httpStatus: response.status });
       }
 
       return payload;
     },
     [authHeaders]
   );
+  const refreshWork = useCallback(async (signal?: AbortSignal) => {
+    if (!authenticated || !state?.access) return;
+    try {
+      const jobs = await apiFetch<ChatJobsResult>("/api/jobs", { signal });
+      if (signal?.aborted) return;
+      setChatJobs(current => {
+        const next = { ...current };
+        for (const job of jobs.jobs) next[job.chatId] = mergeJobsForChat(next[job.chatId] ?? [], [job]);
+        return next;
+      });
+      if (state.access.mode === "full") {
+        const inbox = await apiFetch<{ acknowledgments: WorkInput[]; scanError?: string }>("/api/acknowledgments?pending=true&limit=50", { signal });
+        if (signal?.aborted) return;
+        setWorkInputs(inbox.acknowledgments);
+        setWorkFreshness(inbox.scanError ? "Jobs refreshed · confirmation scan unavailable" : "Updated " + new Date().toLocaleTimeString());
+      } else {
+        setWorkInputs([]);
+        setWorkFreshness("Updated " + new Date().toLocaleTimeString());
+      }
+    } catch {
+      if (!signal?.aborted) setWorkFreshness("Could not refresh · showing last known state");
+    }
+  }, [apiFetch, authenticated, state?.access?.mode]);
+  useEffect(() => {
+    if (!authenticated || isControlRoomTile) return;
+    const controller = new AbortController();
+    let refreshing = false;
+    const update = () => {
+      if (refreshing || document.hidden || !navigator.onLine) return;
+      refreshing = true;
+      void refreshWork(controller.signal).finally(() => { refreshing = false; });
+    };
+    const offline = () => setWorkFreshness("Offline · showing last known state");
+    if (!navigator.onLine) offline();
+    update();
+    const timer = window.setInterval(update, workOpen ? 15000 : 60000);
+    document.addEventListener("visibilitychange", update);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", offline);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", offline);
+    };
+  }, [authenticated, workOpen, refreshWork]);
   const flushKeyboardTrace = useCallback(
     async (reason: string) => {
       const events = keyboardTraceBufferRef.current.splice(0);
@@ -5308,7 +5372,7 @@ export function App() {
       const index = await apiFetch<ChatIndex>("/api/chats");
       setChatIndex(index);
       setSelectedChatId((current) => {
-        const next = current && (current === notificationChatRef.current || isTemporaryChatId(current) || chatIndexContainsChat(index, current))
+        const next = current && (current === notificationChatRef.current || current === new URL(window.location.href).searchParams.get("chat") || isTemporaryChatId(current) || chatIndexContainsChat(index, current))
           ? current
           : isFreshControlRoomStart
             ? null
@@ -6501,15 +6565,44 @@ export function App() {
     setChatActionError("");
   }
 
-  function selectChat(chatId: string, options: { fromNotification?: boolean } = {}) {
+  function selectChat(chatId: string, options: { fromNotification?: boolean; history?: boolean; jobId?: string } = {}) {
+    if (state?.access.mode === "single-chat" && state.access.chatId !== chatId) return;
     if (!options.fromNotification) {
       notificationChatRef.current = null;
       clearNotificationTarget(localStorage);
+    }
+    const editor = composerEditorRef.current;
+    if (!sendingNowRef.current && editor?.dataset.chatId === selectedChatIdRef.current && selectedChatIdRef.current !== chatId) {
+      commitComposerEditorState(editor);
+    }
+    composerComposingRef.current = false;
+    setComposerComposing(false);
+    if (!options.history && !isControlRoomTile && !isTemporaryChatId(chatId)) {
       const url = new URL(window.location.href);
-      if (url.searchParams.has("chat")) {
-        url.searchParams.delete("chat");
-        window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+      url.searchParams.set("chat", chatId);
+      if (options.jobId) url.searchParams.set("job", options.jobId);
+      else url.searchParams.delete("job");
+      if (url.href !== window.location.href) {
+        if (!options.fromNotification && !new URL(window.location.href).searchParams.has("chat")) {
+          const previous = selectedChatIdRef.current;
+          if (previous && !isTemporaryChatId(previous)) {
+            const previousUrl = new URL(window.location.href);
+            previousUrl.searchParams.set("chat", previous);
+            window.history.replaceState(window.history.state, "", previousUrl);
+          }
+        }
+        if (options.fromNotification) window.history.replaceState(window.history.state, "", url);
+        else window.history.pushState(window.history.state, "", url);
       }
+    }
+    setWorkJob(options.jobId ?? null);
+    if (options.fromNotification && options.jobId) setWorkOpen(true);
+    if (!isControlRoomTile && !isTemporaryChatId(chatId)) {
+      setRecentChatIds(current => {
+        const next = [chatId, ...current.filter(id => id !== chatId)].slice(0, 8);
+        try { localStorage.setItem("remote-recent-chats-v1", JSON.stringify(next)); } catch {}
+        return next;
+      });
     }
     setUnreadChatIds((current) => {
       if (!current.has(chatId)) {
@@ -6531,17 +6624,28 @@ export function App() {
     closeMobileMenuPanels();
   }
 
+  const selectChatRef = useRef(selectChat);
+  selectChatRef.current = selectChat;
+  useEffect(() => {
+    if (isControlRoomTile) return;
+    const restore = () => {
+      const params = new URL(window.location.href).searchParams;
+      const chat = params.get("chat") ?? readStoredSelectedChatId();
+      const job = params.get("job") ?? undefined;
+      if (chat) selectChatRef.current(chat, { history: true, jobId: job });
+      setWorkOpen(Boolean(job));
+    };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
   notificationNavigationHandlerRef.current = (target) => {
     if (state?.access.mode === "single-chat" && state.access.chatId !== target.chatId) {
       setNotice("This notification targets another chat. Sign in with full Remote access to open it.");
       throw new Error("Notification target is outside this chat's access");
     }
     notificationChatRef.current = target.chatId;
-    const url = new URL(window.location.href);
-    url.searchParams.set("chat", target.chatId);
-    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
     rememberSelectedChatId(target.chatId);
-    selectChat(target.chatId, { fromNotification: true });
+    selectChat(target.chatId, { fromNotification: true, jobId: target.jobId });
     requestChatScroll();
     if (authenticated) void loadChatDetail(target.chatId, true).then(() => requestChatScroll());
   };
@@ -6554,11 +6658,7 @@ export function App() {
   useEffect(() => {
     if (!authenticated || !selectedChat || selectedChat.id !== notificationChatRef.current || selectedChat.id !== selectedChatId) return;
     clearNotificationTarget(localStorage, selectedChat.id);
-    const url = new URL(window.location.href);
-    if (url.searchParams.get("chat") === selectedChat.id) {
-      url.searchParams.delete("chat");
-      window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
-    }
+
   }, [authenticated, selectedChat, selectedChatId]);
 
   useEffect(() => {
@@ -7098,7 +7198,8 @@ export function App() {
     const editor = composerEditorRef.current;
 
     if (editor) {
-      if (document.activeElement !== editor || !draft) {
+      if (composerComposingRef.current) return;
+      if (document.activeElement !== editor) {
         syncComposerEditorText(editor, draft);
         const end = rawTextFromComposerEditor(editor).length;
         composerSelectionRef.current = { start: end, end };
@@ -8429,14 +8530,23 @@ export function App() {
     const outgoingDraft = options.textOverride ?? liveComposerDraft ?? draft;
     const outgoingAttachments = options.attachmentsOverride ?? pendingAttachments;
 
-    if (sending || !targetChatId || (!outgoingDraft.trim() && !outgoingAttachments.length)) {
+    if (sendingNowRef.current || (!options.voiceNote && composerComposingRef.current) || !targetChatId || (!outgoingDraft.trim() && !outgoingAttachments.length)) {
       return false;
     }
 
     const optimisticAt = new Date().toISOString();
     const optimisticMessageId = optimisticPromptId(optimisticAt);
-    const clientRequestId =
-      globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const retryKey = JSON.stringify([outgoingDraft, outgoingAttachments.map(file => file.id), Boolean(options.voiceNote)]);
+    const priorSend = uncertainSendsRef.current.get(targetChatId);
+    if (priorSend && priorSend.key !== retryKey) {
+      setSendFeedback({ chatId: targetChatId, message: "The previous send is unconfirmed. Check its job or restore the original draft and files before retrying." });
+      return false;
+    }
+    const clientRequestId = priorSend?.id ??
+      (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    sendingNowRef.current = true;
+    setSendFeedback(null);
+    if (!options.preserveDraft) writeChatDraft(localStorage, targetChatId, outgoingDraft);
     let receiptId: string | undefined;
     let submittedPromptText = outgoingDraft;
     let promptRequestAttempted = false;
@@ -8534,6 +8644,7 @@ export function App() {
         setNotice(result.message ?? "Queued on server for this chat");
       }
 
+      uncertainSendsRef.current.delete(targetChatId);
       if (!options.preserveDraft) {
         setDraftForChat(targetChatId, "");
       }
@@ -8566,6 +8677,7 @@ export function App() {
       }
 
       if (acceptedJob) {
+        uncertainSendsRef.current.delete(targetChatId);
         rememberJob(acceptedJob);
         const acceptedDisposition = acceptedJob.status === "queued" ? "queued" : "started";
         applyOptimisticPrompt(
@@ -8609,35 +8721,46 @@ export function App() {
       if (receiptId) {
         clearPromptReceipt(receiptId);
       }
-      setNotice(error instanceof Error ? error.message : "Prompt failed");
+      const status = (error as { httpStatus?: number } | null)?.httpStatus;
+      const deliveryUnknown = Boolean(priorSend) || (promptRequestAttempted && (status === undefined || status >= 500 || status === 408));
+      if (deliveryUnknown) uncertainSendsRef.current.set(targetChatId, { key: retryKey, id: clientRequestId });
+      const reason = error instanceof Error ? error.message : "Prompt failed";
+      setSendFeedback({ chatId: targetChatId, message: deliveryUnknown
+        ? "Delivery unconfirmed. Check the job or retry the unchanged draft in this tab."
+        : reason + (options.preserveDraft ? ". Use the microphone retry to try again." : " Your draft is still here.") });
       return false;
     } finally {
+      sendingNowRef.current = false;
       setPendingPrompt(null);
       setSending(false);
     }
   }
 
+  async function checkUnconfirmedSend(chatId: string) {
+    const pending = uncertainSendsRef.current.get(chatId);
+    if (sendingNowRef.current || !pending) return;
+    try {
+      const result = await apiFetch<ChatJobsResult>(`/api/chats/${encodeURIComponent(chatId)}/jobs`);
+      if (uncertainSendsRef.current.get(chatId) !== pending || sendingNowRef.current || selectedChatIdRef.current !== chatId) return;
+      const job = result.jobs.find(item => item.clientRequestId === pending.id);
+      if (!job) {
+        setSendFeedback({ chatId, message: "No matching job yet. Retry the unchanged draft in this tab to reuse the same request ID." });
+        return;
+      }
+      rememberJob(job);
+      uncertainSendsRef.current.delete(chatId);
+      setSendFeedback({ chatId, message: "The server received your previous send. Your draft was kept so you can keep editing." });
+      selectChat(chatId, { jobId: job.id });
+      setWorkOpen(true);
+    } catch {
+      setSendFeedback({ chatId, message: "Could not check the server. Your draft is still here." });
+    }
+  }
+
   function sendPromptFromPointer(event: ReactPointerEvent<HTMLButtonElement>) {
-    if (event.button !== 0) {
-      return;
-    }
-
-    if (dictationRecording) {
-      event.preventDefault();
-      sendHandledOnPointerDownRef.current = true;
-      event.currentTarget.blur();
-      stopDictation();
-      return;
-    }
-
-    if (sending || dictationStarting || dictationProcessing || !selectedChatId || (!draft.trim() && !pendingAttachments.length)) {
-      return;
-    }
-
-    event.preventDefault();
-    sendHandledOnPointerDownRef.current = true;
-    event.currentTarget.blur();
-    void sendPrompt();
+    // Preserve keyboard focus for mouse activation. Touch is sent on the click,
+    // so dragging away or canceling a tap cannot send a prompt.
+    if (event.pointerType === "mouse" && event.button === 0) event.preventDefault();
   }
 
   function activateScrollButton(event: ReactPointerEvent<HTMLButtonElement> | ReactTouchEvent<HTMLButtonElement> | ReactMouseEvent<HTMLButtonElement>) {
@@ -8655,11 +8778,6 @@ export function App() {
   }
 
   function sendPromptFromClick() {
-    if (sendHandledOnPointerDownRef.current) {
-      sendHandledOnPointerDownRef.current = false;
-      return;
-    }
-
     if (dictationRecording) {
       stopDictation();
       return;
@@ -8675,14 +8793,14 @@ export function App() {
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
-      event.nativeEvent.isComposing ||
+      event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || composerComposingRef.current ||
       window.matchMedia("(pointer: coarse)").matches ||
       sending ||
       dictationStarting ||
       dictationRecording ||
       dictationProcessing ||
       !selectedChatId ||
-      (!draft.trim() && !pendingAttachments.length)
+      (!rawTextFromComposerEditor(event.currentTarget).trim() && !pendingAttachments.length)
     ) {
       return;
     }
@@ -9200,6 +9318,12 @@ export function App() {
             <p className="overline">{serverDisplayName}</p>
             <h2>{topbarTitle}</h2>
           </div>
+          {!isControlRoomTile && state?.access && <WorkTrigger
+            pending={singleChatAccess ? Number(Boolean(selectedChat?.pendingConfirmation)) : workInputs.length}
+            active={state.runner.activeJobs + state.runner.queuedJobs}
+            open={workOpen}
+            onOpen={() => setWorkOpen(true)}
+          />}
           <div className="chat-topbar-actions">
             {!singleChatAccess ? (
               <>
@@ -9598,6 +9722,7 @@ export function App() {
               <DictationWaveform processing={dictationProcessing} barsRef={dictationBarsRef} />
             ) : (
               <div
+                key={selectedChatId}
                 id={composerInputId(selectedChatId)}
                 ref={attachComposerEditor}
                 className="composer-editor"
@@ -9627,10 +9752,20 @@ export function App() {
                   const editor = event.currentTarget;
                   window.requestAnimationFrame(() => rememberComposerSelection(editor));
                 }}
-                onInput={(event) => {
+                onCompositionStart={() => {
+                  composerComposingRef.current = true;
+                  setComposerComposing(true);
+                }}
+                onCompositionEnd={(event) => {
+                  composerComposingRef.current = false;
+                  setComposerComposing(false);
                   commitComposerEditorState(event.currentTarget);
                 }}
+                onInput={(event) => {
+                  if (!composerComposingRef.current) commitComposerEditorState(event.currentTarget);
+                }}
                 onPaste={(event) => {
+                  if (composerComposingRef.current) return;
                   event.preventDefault();
                   const pastedFiles = clipboardAttachmentFiles(event.clipboardData);
 
@@ -9656,13 +9791,20 @@ export function App() {
               type="button"
               onPointerDown={sendPromptFromPointer}
               onClick={sendPromptFromClick}
-              disabled={!selectedChatId || dictationStarting || dictationRecording || dictationProcessing || sending || (!draft.trim() && !pendingAttachments.length)}
+              disabled={!selectedChatId || composerComposing || dictationStarting || dictationRecording || dictationProcessing || sending || (!draft.trim() && !pendingAttachments.length)}
               aria-label="Send prompt"
               title="Send prompt"
             >
               {sending || dictationProcessing ? <Loader2 className="spin" size={18} /> : <Send size={18} />}
               Send
             </button>
+            {sendFeedback?.chatId === selectedChatId && (
+              <div className="composer-delivery" role="status">
+                <span>{sendFeedback.message}</span>
+                {selectedChatId && uncertainSendsRef.current.has(selectedChatId) &&
+                  <button type="button" disabled={sending} onClick={() => void checkUnconfirmedSend(selectedChatId)}>Check job</button>}
+              </div>
+            )}
             {pendingAttachments.length ? (
               <div className="attachment-list" aria-label="Files to send">
                 {pendingAttachments.map((attachment) => {
@@ -9733,6 +9875,33 @@ export function App() {
           </button>
         </div>
       ) : null}
+      {workOpen && state?.access && !isControlRoomTile && (() => {
+        const scope = state.access.mode === "single-chat" ? state.access : null;
+        const jobs = [...new Map([...Object.values(chatJobs).flat(), ...activeRunJobs]
+          .filter(job => !job.activityUnverified && (!scope || job.chatId === scope.chatId && (!scope.visibleAfter || job.createdAt >= scope.visibleAfter)))
+          .map(job => [job.id, job])).values()]
+          .sort((a,b) => (b.finishedAt ?? b.startedAt ?? b.createdAt).localeCompare(a.finishedAt ?? a.startedAt ?? a.createdAt));
+        const openWorkChat = (id:string, jobId?:string) => {
+          const alreadySelected = id === selectedChatIdRef.current;
+          selectChat(id, { jobId });
+          setWorkOpen(false);
+          if (alreadySelected) void loadChatDetail(id, true);
+        };
+        return <WorkSheet jobs={jobs} dispatch={!scope && selectedChatId && state.runner.settingsOptions
+          ? <TaskInbox key={selectedChatId} api={apiFetch} parent={selectedChatId} chats={[...chatSummaryById.values()]}
+              defaultSettings={state.runner.settings} capabilities={state.runner.settingsOptions.modelCapabilities ?? {}}
+              onOpen={openWorkChat} download={async url => {
+                const response=await fetch(url,{headers:authHeaders});
+                if (!response.ok) throw Error("This task artifact is unavailable.");
+                return response.blob();
+              }} /> : null} inputs={scope
+          ? selectedChat && selectedChat.id === scope.chatId && selectedChat.pendingConfirmation
+            ? [{ ...selectedChat.pendingConfirmation, cid: selectedChat.id }] : []
+          : workInputs} chats={chatSummaryById} recents={recentChatIds.filter(id => chatSummaryById.has(id) && (!scope || id === scope.chatId))}
+          focusJob={workJob && jobs.some(job => job.id === workJob && job.chatId !== selectedChatId) ? null : workJob} freshness={workFreshness} onRefresh={() => void refreshWork()}
+          label={id => jobStatusLabel(jobs.find(job => job.id === id)!)}
+          onClose={() => setWorkOpen(false)} onOpen={openWorkChat} />;
+      })()}
       <RunBoard open={runBoardOpen} jobs={activeRunJobs} chatById={chatSummaryById} nowMs={durationNow} onClose={closeRunBoard} />
     </main>
   );

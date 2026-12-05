@@ -49,7 +49,10 @@ function notificationTarget(data = {}) {
   if (url.origin !== self.location.origin) url = new URL("/", self.location.origin);
   const chatId = typeof data.chatId === "string" ? data.chatId.trim() : url.searchParams.get("chat")?.trim();
   const targetUrl = new URL("/", self.location.origin);
-  if (chatId && chatId.length <= 200) targetUrl.searchParams.set("chat", chatId);
+  if (chatId && chatId.length <= 200) {
+    targetUrl.searchParams.set("chat", chatId);
+    if (typeof data.jobId === "string" && /^[a-zA-Z0-9._:-]{1,160}$/.test(data.jobId)) targetUrl.searchParams.set("job", data.jobId);
+  }
   lastNavigationTime = Math.max(Date.now(), lastNavigationTime + 1);
   return { id: `${lastNavigationTime}-${Math.random().toString(36).slice(2)}`, createdAt: lastNavigationTime, chatId: targetUrl.searchParams.get("chat") || "", jobId: data.jobId, url: targetUrl.href };
 }

@@ -254,3 +254,47 @@ Prompt audit events include prompt length, a short whitespace-normalized preview
 ## Safety Notes
 
 The server listens on `0.0.0.0` because the app is meant to be reachable through a tunnel. Keep `ENABLE_WINDOW_CONTROL=false` until `CONTROL_TOKEN` is set. Prefer Cloudflare Access in front of the tunnel for another authentication layer.
+
+## Installing a Linux release after the runner is idle
+
+With Node.js 24, build in a separate checkout with `npm ci --include=dev && npm run build`. Leave its build
+directories in place. Run the installer from a session outside the target
+service's control group, as an operator authorized to manage that unit.
+
+```sh
+staged_root=/absolute/path/to/tested-checkout
+revision=$(git -C "$staged_root" rev-parse --short HEAD)
+node_bin=$(dirname "$(command -v node)")
+sudo env PATH="$node_bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  VERIFY_TASK_DISPATCH=1 MAX_WAIT_SECONDS=3600 POLL_SECONDS=15 \
+  sh "$staged_root/scripts/install-linux-release-when-idle.sh" \
+  /opt/contabo-harness contabo-harness.service "$staged_root" "$revision" 8787
+```
+
+Set `VERIFY_TASK_DISPATCH=1` when the service is already configured with
+`REMOTE_TASK_DISPATCH=true` and an owner-only file creation mask
+(`UMask=0077` for systemd). The installer does not change unit configuration,
+the checkout, provider settings, or runtime data. The optional
+`RUNNER_JOURNAL_PATH` must match the service's configured journal if it uses
+a custom path.
+
+The installer validates the staged and current client/server entry points,
+stages only the build directories, and requires four idle samples plus a
+last check before stopping the unit. It checks active and queued jobs,
+external session activity, and the persisted runner journal. It rechecks
+the journal after stop. It retains prior hashed client assets and moves the
+original build trees into the private backup under
+`.runtime/install-backup.*`. It verifies authenticated health, root and
+login, and can verify the dispatcher and its database permissions. On
+failed startup or health, it restores the previous trees and checks the
+old service, unless the candidate may have active work. Check
+`.runtime/install-<revision>.log` for the backup path and final status.
+
+A checkout without the separate Claude integration is suitable for the
+Codex-only pilot. The installer refuses a candidate missing the Claude
+runtime module if it is present in the running installation. Integrate and
+build the separately maintained provider changes before using this command
+against such a host.
+
+Run the isolated installer simulation with
+`node scripts/check-linux-release-install.mjs`.

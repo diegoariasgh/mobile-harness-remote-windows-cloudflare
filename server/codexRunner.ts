@@ -37,6 +37,7 @@ type JobEvent = "queued" | "started" | "steered" | "heartbeat" | "completed" | "
 type SteeringResult = { job: CodexRunJob; hadRunningJob: boolean; steered: boolean; activeJob?: CodexRunJob };
 
 type EnqueueOptions = {
+  taskManaged?: boolean;
   clientRequestId?: string;
   chatId: string;
   projectPath: string;
@@ -355,6 +356,18 @@ export class CodexRunner {
       || this.queue.some((item) => item.job.chatId === chatId);
   }
 
+  dispatchReservations(): CodexRunJob[] {
+    return [...this.jobs.values(), ...this.externalJobs]
+      .filter(job => job.status === "running" || job.status === "queued");
+  }
+
+  async steerExactTask(jobId: string, chatId: string, text: string, inputId: string): Promise<string | null> {
+    const job = this.jobs.get(jobId);
+    const session = this.nativeSessions.get(jobId);
+    if (!job?.taskManaged || job.chatId !== chatId || job.status !== "running" || !job.nativeTurnId || !session) return null;
+    return session.steer(text,inputId,"typed");
+  }
+
   hasNativeRunningJob(chatId: string) {
     return this.jobsForChat(chatId).some((job) => job.status === "running" && this.nativeSessions.has(job.id));
   }
@@ -520,6 +533,7 @@ export class CodexRunner {
     if (pending) return pending;
     const item = this.queue.find((entry) => entry.job.id === jobId);
     if (!item) return null;
+    if (item.job.taskManaged) throw new CodexRpcError("Use exact task steering from the task receipt.");
     if (item.job.steeringState) throw new CodexRpcError("Steering delivery is awaiting confirmation. The saved prompt will not be sent twice.");
     const runningJob = this.jobsForChat(chatId).find((candidate) => candidate.status === "running");
     if (!runningJob) {
@@ -640,6 +654,7 @@ export class CodexRunner {
     const logBase = `${createdAt.replace(/[:.]/g, "-")}-${safeSegment(options.kind)}-${safeSegment(options.chatId)}-${safeSegment(id)}`;
     const job: CodexRunJob = {
       id,
+      taskManaged: options.taskManaged,
       clientRequestId: options.clientRequestId,
       chatId: options.chatId,
       projectPath: options.projectPath,
@@ -694,7 +709,7 @@ export class CodexRunner {
   private processNext(): void {
     if (!this.externalActivityReady) return;
     while (true) {
-      const nextIndex = this.queue.findIndex((item, index) => !item.job.steeringState
+      const nextIndex = this.queue.findIndex((item, index) => !item.job.steeringState && !item.job.taskRecoveryUnknown
         && (!item.job.notBefore || Date.parse(item.job.notBefore) <= Date.now())
         && !this.queue.slice(0, index).some((earlier) => earlier.job.chatId === item.job.chatId && earlier.job.notBefore && Date.parse(earlier.job.notBefore) > Date.now())
         && !this.runningChatIds.has(item.job.chatId)
@@ -1516,7 +1531,11 @@ export class CodexRunner {
           restoredJob.steeringState = "uncertain";
           restoredJob.message = "Restart interrupted steering confirmation. Prompt saved and held to prevent duplicate delivery; check the chat before resubmitting.";
         }
-        if (restoredJob.status === "running") {
+        if (restoredJob.taskManaged) {
+          restoredJob.status = "queued";
+          restoredJob.taskRecoveryUnknown = true;
+          restoredJob.message = "Task delivery interrupted by restart. Held for reconciliation.";
+        } else if (restoredJob.status === "running") {
           restoredJob.status = "queued";
           restoredJob.kind = "prompt";
           restoredJob.recoveredAfterRestart = true;
@@ -1590,7 +1609,7 @@ export class CodexRunner {
   private emit(job: CodexRunJob, event: JobEvent, persist = true) {
     const rateLimited = isExhaustedRateLimitError(job.message ?? "");
     const retryText = rateLimited ? this.jobTexts.get(job.id) : "resume";
-    if (event === "failed" && (rateLimited || isModelCapacityError(job.message ?? "")) &&
+    if (event === "failed" && !job.taskManaged && (rateLimited || isModelCapacityError(job.message ?? "")) &&
         retryText !== undefined &&
         ![...this.jobs.values()].some((candidate) => candidate.capacityRetryOfJobId === job.id || candidate.rateLimitRetryOfJobId === job.id)) {
       const notBefore = new Date(Date.now() + (rateLimited ? 8 : 5) * 60 * 1000).toISOString();
