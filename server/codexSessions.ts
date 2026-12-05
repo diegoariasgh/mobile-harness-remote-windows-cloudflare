@@ -172,7 +172,7 @@ function isFinalCodexMessage(message: ChatTranscriptMessage) {
   return message.role === "assistant" && (message.isFinal || message.kind === "assistant_final" || !message.kind);
 }
 
-function messageIncludedInMode(message: ChatTranscriptMessage, mode: ChatMessageViewMode) {
+export function messageIncludedInMode(message: ChatTranscriptMessage, mode: ChatMessageViewMode) {
   if (message.role === "user" || message.kind === "task_complete" || message.kind === "forked_from") {
     return true;
   }
@@ -495,7 +495,7 @@ function clampDetailTurns(value: number | undefined): number {
   return Math.min(maxDetailTurns, Math.max(1, Math.floor(value ?? defaultDetailTurns)));
 }
 
-function paginateTranscriptMessages(messages: ChatTranscriptMessage[], requestedTurns: number) {
+export function paginateTranscriptMessages(messages: ChatTranscriptMessage[], requestedTurns: number) {
   const visibleTurns = clampDetailTurns(requestedTurns);
   const userIndexes = messages.reduce<number[]>((indexes, message, index) => {
     if (message.role === "user") {

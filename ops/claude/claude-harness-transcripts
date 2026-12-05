@@ -1,0 +1,178 @@
+#!/usr/bin/python3 -I
+"""Read-only view of Claude Code chat history for the Contabo harness.
+
+Runs as claude-agent through claude-harness-run. It only ever reads
+~/.claude/projects/*/<session>.jsonl and prints the conversation itself
+(prompts, replies, tool steps), trimmed. Login data, settings and API
+bookkeeping records are never printed.
+
+  list          one JSON object per line, a summary of each session
+  read <uuid>   one JSON object: the session's messages
+"""
+import glob
+import json
+import os
+import re
+import sys
+
+PROJECTS = os.path.join(os.environ.get("HOME", "/var/lib/claude-agent"), ".claude", "projects")
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+MAX_TEXT = 12000
+MAX_TOOL_TEXT = 4000
+
+
+def clip(text, limit):
+    return text if len(text) <= limit else text[:limit] + "\n…"
+
+
+def text_parts(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text").strip()
+    return ""
+
+
+def tool_result_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return ""
+
+
+def is_hidden_user_text(text):
+    stripped = text.lstrip()
+    return (not stripped) or stripped.startswith(("<command-", "<local-command", "<system-reminder", "Caveat: "))
+
+
+def parse(path):
+    """Turn a transcript into harness messages. Returns (messages, cwd)."""
+    messages = []
+    cwd = None
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for index, line in enumerate(handle):
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            kind = record.get("type")
+            # A message sent while Claude was working is stored as a queue record
+            # when Claude takes it in mid-turn, not as a normal user record.
+            if (kind == "queue-operation" and record.get("operation") == "remove"
+                    and record.get("reason") == "absorbed_mid_turn" and isinstance(record.get("content"), str)
+                    and not is_hidden_user_text(record["content"])):
+                messages.append({"id": record.get("commandUuid") or f"queued-{index}", "role": "user", "kind": "user_prompt",
+                                 "createdAt": record.get("timestamp") or "", "text": clip(record["content"], MAX_TEXT)})
+                continue
+            if kind not in ("user", "assistant") or record.get("isSidechain") or record.get("isMeta"):
+                continue
+            cwd = record.get("cwd") or cwd
+            created = record.get("timestamp") or ""
+            base = record.get("uuid") or str(index)
+            message = record.get("message") or {}
+            content = message.get("content")
+            if kind == "user":
+                if isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "tool_result" for p in content):
+                    for part_index, part in enumerate(content):
+                        if isinstance(part, dict) and part.get("type") == "tool_result":
+                            messages.append({
+                                "id": f"{base}-{part_index}", "role": "tool", "kind": "tool_output",
+                                "callId": part.get("tool_use_id"), "createdAt": created,
+                                "text": clip(tool_result_text(part.get("content")), MAX_TOOL_TEXT),
+                                "status": "error" if part.get("is_error") else "completed",
+                            })
+                    continue
+                text = text_parts(content)
+                if text.lstrip().startswith("<task-notification>"):
+                    messages.append({"id": base, "role": "tool", "kind": "tool_output", "toolName": "background task",
+                                     "createdAt": created, "text": clip(text, MAX_TOOL_TEXT)})
+                    continue
+                if text.startswith("[Request interrupted by user"):
+                    messages.append({"id": base, "role": "assistant", "kind": "assistant_commentary",
+                                     "createdAt": created, "text": "Stopped."})
+                    continue
+                if is_hidden_user_text(text):
+                    continue
+                messages.append({"id": base, "role": "user", "kind": "user_prompt", "createdAt": created,
+                                 "text": clip(text, MAX_TEXT)})
+            else:
+                model = message.get("model")
+                for part_index, part in enumerate(content if isinstance(content, list) else []):
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text" and part.get("text", "").strip():
+                        messages.append({"id": f"{base}-{part_index}", "role": "assistant", "kind": "assistant_commentary",
+                                         "createdAt": created, "text": clip(part["text"], MAX_TEXT), "model": model})
+                    elif part.get("type") == "tool_use":
+                        messages.append({"id": f"{base}-{part_index}", "role": "tool", "kind": "tool_call",
+                                         "toolName": part.get("name"), "callId": part.get("id"), "createdAt": created,
+                                         "text": clip(json.dumps(part.get("input"), ensure_ascii=False), MAX_TOOL_TEXT),
+                                         "model": model})
+    # The last reply text of each turn is the final answer; the rest is commentary.
+    last_text = None
+    for message in messages:
+        if message["role"] == "user":
+            if last_text is not None:
+                last_text["kind"], last_text["isFinal"] = "assistant_final", True
+            last_text = None
+        elif message["role"] == "assistant" and message["text"] != "Stopped.":
+            last_text = message
+    if last_text is not None:
+        last_text["kind"], last_text["isFinal"] = "assistant_final", True
+    return messages, cwd
+
+
+def summary(path):
+    session_id = os.path.basename(path)[:-len(".jsonl")]
+    messages, cwd = parse(path)
+    prompts = [m for m in messages if m["role"] == "user"]
+    finals = [m for m in messages if m.get("isFinal")]
+    stat = os.stat(path)
+    return {
+        "id": session_id,
+        "cwd": cwd,
+        "createdAt": messages[0]["createdAt"] if messages else None,
+        "updatedAt": messages[-1]["createdAt"] if messages else None,
+        "mtimeMs": int(stat.st_mtime * 1000),
+        "firstPrompt": prompts[0]["text"][:400] if prompts else "",
+        "lastPrompt": prompts[-1]["text"][:400] if prompts else "",
+        "lastPromptAt": prompts[-1]["createdAt"] if prompts else None,
+        "lastResponse": finals[-1]["text"][:400] if finals else "",
+        "lastResponseAt": finals[-1]["createdAt"] if finals else None,
+        "turns": len(prompts),
+    }
+
+
+def session_path(session_id):
+    if not UUID.match(session_id):
+        return None
+    matches = glob.glob(os.path.join(PROJECTS, "*", session_id + ".jsonl"))
+    return matches[0] if matches else None
+
+
+def main(argv):
+    if argv[:1] == ["list"] and len(argv) == 1:
+        for path in sorted(glob.glob(os.path.join(PROJECTS, "*", "*.jsonl"))):
+            if UUID.match(os.path.basename(path)[:-len(".jsonl")]):
+                try:
+                    print(json.dumps(summary(path), ensure_ascii=False))
+                except OSError:
+                    continue
+        return 0
+    if argv[:1] == ["read"] and len(argv) == 2:
+        path = session_path(argv[1])
+        if not path:
+            print(json.dumps({"id": argv[1], "found": False}))
+            return 0
+        messages, cwd = parse(path)
+        print(json.dumps({"id": argv[1], "found": True, "cwd": cwd, "messages": messages}, ensure_ascii=False))
+        return 0
+    if argv[:1] == ["exists"] and len(argv) == 2:
+        return 0 if session_path(argv[1]) else 1
+    print("usage: claude-harness-transcripts list | read <uuid> | exists <uuid>", file=sys.stderr)
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

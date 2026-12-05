@@ -205,8 +205,12 @@ export type ChatTranscriptMessage = ChatMessageExcerpt & {
 
 export type ChatMessageViewMode = "final" | "codex";
 
+export type ChatAgent = "codex" | "claude";
+
 export type ChatSummary = {
   id: string;
+  /** Which coding agent owns the chat. Missing means Codex. */
+  agent?: ChatAgent;
   title: string;
   projectName: string;
   projectPath: string;
@@ -220,6 +224,7 @@ export type ChatSummary = {
 export type ChatDetail = {
   pendingConfirmation?: import("../shared/confirmation.js").PendingConfirmation;
   id: string;
+  agent?: ChatAgent;
   title: string;
   projectName: string;
   projectPath: string;

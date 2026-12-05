@@ -1,0 +1,61 @@
+#!/bin/bash
+# Starts Claude Code for the Contabo harness, as the claude-agent user.
+# The harness may only run this script (see sudoers.claude-harness), and this
+# script only accepts a session id, a model name and a project folder, or one of
+# two read-only history requests. It never passes through arbitrary flags, so
+# the harness cannot change how Claude runs or read Claude's login.
+#
+#   claude-harness-run --session <uuid> [--cwd <dir>] [--model <name>]
+#   claude-harness-run --list-sessions
+#   claude-harness-run --read-session <uuid>
+set -euo pipefail
+umask 002
+
+[ "$(id -un)" = "claude-agent" ] || { echo "claude-harness-run must run as claude-agent" >&2; exit 64; }
+
+export HOME=/var/lib/claude-agent
+export PATH=/opt/contabo-harness-claude/bin:/opt/contabo-harness-node/bin:/usr/bin:/bin
+PROJECTS_ROOT=/srv/agent-projects
+TRANSCRIPTS=/usr/local/libexec/claude-harness-transcripts
+uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+
+case "${1:-}" in
+  --list-sessions)
+    [ $# -eq 1 ] || { echo "--list-sessions takes no arguments" >&2; exit 64; }
+    exec /usr/bin/python3 -I "$TRANSCRIPTS" list ;;
+  --read-session)
+    [ $# -eq 2 ] && [[ "$2" =~ $uuid ]] || { echo "--read-session needs one session id" >&2; exit 64; }
+    exec /usr/bin/python3 -I "$TRANSCRIPTS" read "$2" ;;
+esac
+
+PERMISSION_MODE=default
+# Root-owned settings for the launcher. Only PERMISSION_MODE is read from it.
+if [ -r /etc/claude-harness.conf ]; then
+  value=$(sed -n 's/^PERMISSION_MODE=\([A-Za-z]*\)$/\1/p' /etc/claude-harness.conf | tail -1)
+  [ -n "$value" ] && PERMISSION_MODE=$value
+fi
+case "$PERMISSION_MODE" in default|acceptEdits|bypassPermissions) ;; *) echo "bad PERMISSION_MODE" >&2; exit 64;; esac
+
+session_id="" model="" cwd=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --session) session_id=${2:-}; shift 2 ;;
+    --model) model=${2:-}; shift 2 ;;
+    --cwd) cwd=${2:-}; shift 2 ;;
+    *) echo "unsupported argument: $1" >&2; exit 64 ;;
+  esac
+done
+
+[[ "$session_id" =~ $uuid ]] || { echo "a valid --session id is required" >&2; exit 64; }
+[[ -z "$model" || "$model" =~ ^[A-Za-z0-9._-]{1,64}(\[1m\])?$ ]] || { echo "bad model name" >&2; exit 64; }
+cwd=$(realpath -e -- "${cwd:-$PROJECTS_ROOT}")
+case "$cwd" in "$PROJECTS_ROOT"|"$PROJECTS_ROOT"/*) ;; *) echo "project folder must be inside $PROJECTS_ROOT" >&2; exit 64 ;; esac
+cd -- "$cwd"
+
+# Resume the session if Claude already has it, otherwise start it with this id.
+if /usr/bin/python3 -I "$TRANSCRIPTS" exists "$session_id"; then session_flag=--resume; else session_flag=--session-id; fi
+
+args=(-p --input-format stream-json --output-format stream-json --verbose --replay-user-messages
+      --permission-mode "$PERMISSION_MODE" "$session_flag" "$session_id")
+[ -n "$model" ] && args+=(--model "$model")
+exec claude "${args[@]}"

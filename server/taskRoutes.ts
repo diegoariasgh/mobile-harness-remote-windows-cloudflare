@@ -83,7 +83,7 @@ export function installTaskRoutes(app: Application, auth: RequestHandler, option
       const checked = await Promise.all(waiting.map(async task => {
         try {
           const chat = await options.getChat(task.chatId);
-          return chat && fs.realpathSync(chat.projectPath) === task.projectRoot ? task.id : null;
+          return chat && chat.agent !== "claude" && fs.realpathSync(chat.projectPath) === task.projectRoot ? task.id : null;
         } catch { return null; }
       }));
       routesReady = new Set(checked.filter((item): item is string => item !== null));
@@ -125,6 +125,7 @@ export function installTaskRoutes(app: Application, auth: RequestHandler, option
       for (const task of tasks) {
         const worker=await options.getChat(task.chatId);
         if (!worker || worker.projectPath!==task.projectPath) throw Error("Worker project or destination changed. Review the batch again.");
+        if (worker.agent==="claude") throw Error("Tracked dispatch is limited to Codex until other provider budgets can be checked.");
         const settings=options.settings(task.settings);
         specs.push({id:task.id,chatId:worker.id,projectRoot:fs.realpathSync(worker.projectPath),
           prompt:task.prompt.trimEnd(),dependsOn:[...new Set<string>(task.dependsOn)],settings:{...settings,updatedAt:""}});
