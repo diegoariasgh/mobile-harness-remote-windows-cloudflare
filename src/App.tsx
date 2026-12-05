@@ -283,6 +283,7 @@ type ChatTranscriptMessage = ChatMessageExcerpt & {
   voiceNoteMimeType?: string;
   queuedJobId?: string;
   clientRequestId?: string;
+  serverEchoAt?: string;
   model?: string;
   reasoningEffort?: CodexRunSettings["reasoningEffort"];
   speed?: CodexRunSettings["speed"];
@@ -950,7 +951,7 @@ function optimisticVoiceNoteId(createdAt: string) {
 }
 
 function isOptimisticPromptMessage(message: ChatTranscriptMessage) {
-  return message.role === "user" && message.id.startsWith("optimistic-user-");
+  return message.role === "user" && message.id.startsWith("optimistic-user-") && !message.serverEchoAt;
 }
 
 function isOptimisticVoiceNoteMessage(message: ChatTranscriptMessage) {
@@ -1006,7 +1007,11 @@ function findServerPromptMatchIndex(messages: ChatTranscriptMessage[], optimisti
       return false;
     }
     // An echo already matched to another send cannot acknowledge this one too.
-    if (isOptimisticPromptMessage(message)) return message.id === optimistic.id;
+    if (message.id.startsWith("optimistic-user-")) return message.id === optimistic.id;
+
+    if (optimistic.serverEchoAt) {
+      return (message.serverEchoAt ?? message.createdAt) === optimistic.serverEchoAt;
+    }
 
     const messageTime = Date.parse(message.createdAt);
 
@@ -1016,6 +1021,19 @@ function findServerPromptMatchIndex(messages: ChatTranscriptMessage[], optimisti
 
     return messageTime >= optimisticTime - (optimistic.queuedJobId ? 0 : 60000);
   });
+}
+
+function acknowledgePromptEcho(server: ChatTranscriptMessage, local: ChatTranscriptMessage): ChatTranscriptMessage {
+  // Retain the mounted bubble's key and voice-note pairing, but record that
+  // this is now server history even when a later window omits the prompt.
+  return {
+    ...preserveOptimisticRunSettings(server, local),
+    id: local.id,
+    createdAt: local.createdAt,
+    clientRequestId: local.clientRequestId,
+    label: local.label ?? server.label,
+    serverEchoAt: server.serverEchoAt ?? server.createdAt
+  };
 }
 
 function dedupeMessagesById(messages: ChatTranscriptMessage[]) {
@@ -1041,48 +1059,32 @@ function mergeChatDetailPreservingOptimistic(
   const incomingMessages = [...(incoming.messages ?? [])];
   let replacedOptimisticPrompt = false;
   const echoedQueueIds = new Set<string>();
-  const optimisticMessages = (current.messages ?? []).filter((message) => {
-    if (isOptimisticVoiceNoteMessage(message)) {
-      return true;
-    }
-
-    if (!isOptimisticPromptMessage(message)) {
-      return false;
-    }
+  const currentMessages = current.messages ?? [];
+  const pendingMessages = currentMessages.filter((message) => {
+    if (isOptimisticVoiceNoteMessage(message)) return true;
+    if (!isOptimisticPromptMessage(message) && !message.serverEchoAt) return false;
 
     const matchingPromptIndex = findServerPromptMatchIndex(incomingMessages, message);
-
     if (matchingPromptIndex >= 0) {
-      const serverMessage = incomingMessages[matchingPromptIndex];
-
-      // Keep the optimistic prompt's render identity after the server echo arrives.
-      // Replacing it with a fresh transcript node during polling makes iOS PWAs jump
-      // upward a few seconds after send, especially while the keyboard/composer is active.
-      incomingMessages[matchingPromptIndex] = {
-        ...preserveOptimisticRunSettings(serverMessage, message),
-        id: message.id,
-        createdAt: message.createdAt,
-        clientRequestId: message.clientRequestId,
-        label: message.label ?? serverMessage.label
-      };
+      incomingMessages[matchingPromptIndex] = acknowledgePromptEcho(incomingMessages[matchingPromptIndex], message);
       replacedOptimisticPrompt = true;
       if (message.queuedJobId) echoedQueueIds.add(message.queuedJobId);
       return false;
     }
 
-    return true;
+    return isOptimisticPromptMessage(message);
   });
 
-  const mergedWindow = preserveExistingMessages
-    ? mergeTranscriptWindow(current.messages ?? [], incomingMessages, messagesRepresentSameTranscriptItem)
-    : incomingMessages;
-  const preservedMessageCount = Math.max(0, mergedWindow.length - incomingMessages.length);
-  const messages = dedupeMessagesById([...mergedWindow, ...optimisticMessages.map(message =>
+  // Merge local items once. Appending them again after the merge used to
+  // move old acknowledged prompts beyond the newest reply and divider.
+  const historyToKeep = (preserveExistingMessages ? currentMessages : pendingMessages).map(message =>
     message.queuedJobId && echoedQueueIds.has(message.queuedJobId) ? { ...message, queuedJobId: undefined } : message
-  )]);
-  const lastOptimisticPrompt = optimisticMessages.filter(message => isOptimisticPromptMessage(message) && !message.queuedJobId).at(-1);
+  );
+  const messages = mergeTranscriptWindow(historyToKeep, incomingMessages, messagesRepresentSameTranscriptItem);
+  const preservedMessageCount = Math.max(0, messages.length - incomingMessages.length);
+  const lastOptimisticPrompt = pendingMessages.filter(message => isOptimisticPromptMessage(message) && !message.queuedJobId).at(-1);
 
-  if (!lastOptimisticPrompt && !optimisticMessages.some(message => message.queuedJobId) && !preservedMessageCount) {
+  if (!lastOptimisticPrompt && !pendingMessages.some(message => message.queuedJobId) && !preservedMessageCount) {
     return replacedOptimisticPrompt ? { ...incoming, messages } : incoming;
   }
 
@@ -1141,6 +1143,7 @@ function sameChatDetailForRender(a: ChatDetail | null, b: ChatDetail) {
       message.role === other.role &&
       message.kind === other.kind &&
       message.queuedJobId === other.queuedJobId &&
+      message.serverEchoAt === other.serverEchoAt &&
       message.createdAt === other.createdAt &&
       message.text === other.text &&
       (message.label ?? "") === (other.label ?? "") &&
@@ -1178,6 +1181,7 @@ function sameChatDetailForQuietRefresh(a: ChatDetail | null, b: ChatDetail) {
     return (
       other &&
       message.queuedJobId === other.queuedJobId &&
+      message.serverEchoAt === other.serverEchoAt &&
       chatMessageStableSignature(message) === chatMessageStableSignature(other)
     );
   });
@@ -1370,6 +1374,9 @@ function readCachedChatHistories(): CachedChatHistory[] {
         (item): item is CachedChatHistory =>
           isRecord(item) && isCachedChatDetail(item.chat) && typeof item.cachedAt === "string"
       )
+      // Legacy cache entries used the same ID for confirmed echoes and
+      // unconfirmed local prompts. Rehydrate those from history/job receipts.
+      .map(item => ({ ...item, chat: { ...item.chat, messages: item.chat.messages.filter(message => !isOptimisticPromptMessage(message)) } }))
       .sort((a, b) => cachedAtMs(b.cachedAt) - cachedAtMs(a.cachedAt))
       .slice(0, maxCachedChatHistories);
   } catch {
@@ -1421,7 +1428,7 @@ function cacheableChatDetail(chat: ChatDetail): ChatDetail {
         }
       : null,
     messages: (chat.messages ?? [])
-      .filter((message) => !isOptimisticVoiceNoteMessage(message) && !message.queuedJobId)
+      .filter((message) => !isOptimisticVoiceNoteMessage(message) && !isOptimisticPromptMessage(message) && !message.queuedJobId)
       .slice(-20)
       .map(trimCachedMessage)
   };
@@ -6527,13 +6534,7 @@ export function App() {
 
           if (matchingPromptIndex >= 0) {
             const serverMessage = messages[matchingPromptIndex];
-            messages[matchingPromptIndex] = {
-              ...preserveOptimisticRunSettings(serverMessage, message),
-              id: message.id,
-              createdAt: message.createdAt,
-              clientRequestId: message.clientRequestId,
-              label: message.label ?? serverMessage.label
-            };
+            messages[matchingPromptIndex] = acknowledgePromptEcho(serverMessage, message);
             continue;
           }
         }

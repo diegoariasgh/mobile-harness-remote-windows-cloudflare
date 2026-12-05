@@ -63,6 +63,7 @@ try {
       if (holdB && !releaseB) await new Promise(resolve => { releaseB = resolve; });
       json = b;
     } else if (path === "/api/chats/c") json = c;
+    else if (path === "/api/chats/a/prompt") json = { ok: true, disposition: "started" };
     await route.fulfill({ json });
   });
   await page.goto(origin + "/?chat=a");
@@ -129,6 +130,74 @@ try {
   await dialog.waitFor();
   await dialog.getByRole("button", { name: "Close" }).tap();
   await page.getByText("History for c", { exact: true }).waitFor();
+  // Reopen A with a legacy cached prompt that was acknowledged before the
+  // server's moving history window advanced. A terminal event refreshes A.
+  const newer = new Date(Date.parse(at) + 1).toISOString();
+  const older = new Date(Date.parse(at) - 600000).toISOString();
+  const expiredEcho = { id: "optimistic-user-old", role: "user", kind: "user_prompt", text: "Old acknowledged prompt", createdAt: older };
+  const latest = [
+    { id: "new-prompt", role: "user", kind: "user_prompt", text: "Current prompt A", createdAt: at },
+    { id: "new-reply", role: "assistant", kind: "assistant_final", text: "Current response A", createdAt: newer, isFinal: true },
+    { id: "new-complete", role: "system", kind: "task_complete", text: "Run complete", createdAt: newer }
+  ];
+  a.messages = latest;
+  await page.evaluate(({ chat, expiredEcho }) => {
+    localStorage.setItem("chat-history-cache-v3", JSON.stringify([
+      { chat: { ...chat, messages: [...chat.messages, expiredEcho] }, mode: "final", cachedAt: new Date().toISOString() }
+    ]));
+    const reopen = new URL(location.href);
+    reopen.search = "?chat=a";
+    location.href = reopen.href;
+  }, { chat: a, expiredEcho });
+  await page.getByText("Current response A", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Open menu" }).tap();
+  await page.getByRole("button", { name: /Fixture chat b/ }).tap();
+  await page.getByText("History for b", { exact: true }).waitFor();
+  socket.send(JSON.stringify({ event: { detail: { job: { ...failed, status: "completed" } } } }));
+  assert.equal(await page.getByRole("separator", { name: "Run complete" }).count(), 1, "B retains only its own divider");
+  assert.equal(await page.getByText("Current response A", { exact: true }).count(), 0);
+  await page.getByRole("button", { name: "Open menu" }).tap();
+  await page.getByRole("button", { name: /Fixture chat a/ }).tap();
+  await page.getByText("Current response A", { exact: true }).waitFor();
+  assert.equal(await page.getByText("Old acknowledged prompt", { exact: true }).count(), 0,
+    "a cached echo outside the history window must not reappear after the current reply");
+  const timeline = page.locator(".chat-message-group, .run-complete-separator");
+  const entries = await timeline.allTextContents();
+  assert.equal(entries.length, 3);
+  assert.match(entries[0], /Current prompt A/);
+  assert.match(entries[1], /Current response A/);
+  assert.match(entries[2], /RUN COMPLETE/i);
+  const composer = page.getByRole("textbox", { name: "New prompt" });
+  await composer.fill("Local prompt awaiting echo");
+  await page.getByRole("button", { name: "Send prompt" }).tap();
+  const localBubble = page.getByLabel("Recent chat messages").getByText("Local prompt awaiting echo", { exact: true });
+  await localBubble.waitFor();
+  await page.waitForFunction(() => document.querySelector(".composer-editor")?.textContent === "");
+  const bubbleKey = await localBubble.evaluate(node => node.closest("[data-render-key]").dataset.renderKey);
+  const echoAt = new Date(Date.now() + 1000).toISOString();
+  const laterAt = new Date(Date.now() + 2000).toISOString();
+  const echo = { id: "server-echo", role: "user", kind: "user_prompt", text: "Local prompt awaiting echo", createdAt: echoAt };
+  const echoReply = { ...latest[1], id: "echo-reply", text: "Acknowledged run", createdAt: laterAt };
+  const echoDivider = { ...latest[2], id: "echo-complete", createdAt: laterAt };
+  a.messages = [...latest, echo, echoReply, echoDivider];
+  socket.send(JSON.stringify({ event: { detail: { job: { ...failed, status: "completed" } } } }));
+  await page.getByText("Acknowledged run", { exact: true }).waitFor();
+  assert.equal(await localBubble.count(), 1);
+  assert.equal(await localBubble.evaluate(node => node.closest("[data-render-key]").dataset.renderKey), bubbleKey,
+    "acknowledgment keeps the original bubble identity");
+  const latestAt = new Date(Date.now() + 5000).toISOString();
+  a.messages = [
+    { ...latest[0], id: "latest-prompt", createdAt: latestAt, text: "Newest prompt" },
+    { ...latest[1], id: "latest-reply", createdAt: latestAt, text: "Newest response" },
+    { ...latest[2], id: "latest-complete", createdAt: latestAt }
+  ];
+  socket.send(JSON.stringify({ event: { detail: { job: { ...failed, status: "completed" } } } }));
+  await page.getByText("Newest response", { exact: true }).waitFor();
+  const afterWindowAdvance = await timeline.allTextContents();
+  assert.equal(await localBubble.count(), 1);
+  assert(afterWindowAdvance.findIndex(text => text.includes("Local prompt awaiting echo")) <
+    afterWindowAdvance.findIndex(text => text.includes("Newest response")),
+    "an acknowledged prompt retained by quiet refresh stays in its own historical turn");
   console.log("Phone fixture passed: Work tap/drag, edge swipe, delayed history, job event and push navigation");
 } finally {
   await browser.close();
