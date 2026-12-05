@@ -96,6 +96,8 @@ export type CodexRunSettingsOptions = {
 };
 
 export type CodexRunJob = {
+  taskManaged?: boolean;
+  taskRecoveryUnknown?: boolean;
   id: string;
   /** Whether this run was launched by this Remote or another Codex client. */
   source?: "remote" | "external";

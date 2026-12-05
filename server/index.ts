@@ -1,3 +1,4 @@
+import { installTaskRoutes } from "./taskRoutes.js";
 import "dotenv/config";
 import cors from "cors";
 import express from "express";
@@ -970,6 +971,51 @@ function requireControlAuth(req: express.Request, res: express.Response, next: e
 
 function requestAccess(res: express.Response): RemoteAccess {
   return (res.locals.remoteAccess as RemoteAccess | undefined) ?? { mode: "full" };
+}
+
+const taskRoutes = installTaskRoutes(app, requireControlAuth, {
+  enabled: process.env.REMOTE_TASK_DISPATCH === "true" && controlTokens.size > 0,
+  database: path.resolve(".runtime/task-dispatch.sqlite"),
+  maxPromptLength,
+  isFull: access => (access as RemoteAccess | undefined)?.mode === "full",
+  getChat,
+  settings: input => settingsForPrompt(input) ?? getRunSettings(),
+  ready: () => runner.refreshExternalActivity(true),
+  activeCount: () => runner.activeJobs,
+  reservations: () => runner.dispatchReservations(),
+  budgetAvailable: () => {
+    const usage = getCachedCodexUsage();
+    const windows = [usage?.fiveHour, usage?.weekly].filter(window => window !== null && window !== undefined);
+    return windows.length > 0 && windows.every(window => window.usedPercent < 90);
+  },
+  busy: chat => runner.willQueueBehindExistingJob(chat),
+  find(task) {
+    return task.jobId
+      ? runner.jobsForChat(task.chatId).find(job => job.id === task.jobId)
+      : runner.jobForClientRequest(task.chatId,task.requestId);
+  },
+  dispatch(task,text) {
+    const summary=summarizePrompt(text);
+    return runner.enqueue({
+      taskManaged:true, clientRequestId:task.requestId, chatId:task.chatId, projectPath:task.projectRoot,
+      text, promptPreview:String(summary.promptPreview ?? ""), promptHash:String(summary.promptHash ?? ""),
+      textLength:text.length, inputSource:"typed", settings:{...task.settings, updatedAt:new Date().toISOString()}
+    });
+  },
+  needsInput: () => false, // Legacy confirmations have no task/attempt identity.
+  cancel(task) {
+    if (!task.jobId) return false;
+    return Boolean(task.status === "queued"
+      ? runner.cancelQueuedJob(task.jobId,task.chatId)
+      : runner.stopRunningJob(task.jobId,task.chatId));
+  },
+  steer: (task,text,inputId) => task.jobId ? runner.steerExactTask(task.jobId,task.chatId,text,inputId) : Promise.resolve(null)
+});
+server.once("close",()=>taskRoutes?.close());
+
+function taskWriteReserved(projectPath: string) {
+  if (!taskRoutes) return false;
+  try { return taskRoutes.conflicts(fs.realpathSync(projectPath)); } catch { return true; }
 }
 
 app.get("/api/live", (_req, res) => {
@@ -2416,6 +2462,10 @@ app.post("/api/chats/:id/confirmation", requireControlAuth, async (req, res) => 
         res.status(409).json({ ok: false, message: "This worker's settings differ from this shared chat's locked settings" });
         return;
       }
+      if (taskWriteReserved(chat.projectPath)) {
+        res.status(409).json({ok:false,message:"A tracked task owns this workspace. The confirmation was not sent."});
+        return;
+      }
       const settings = settingsForPrompt(current.settings);
       const disposition = runner.willQueueBehindExistingJob(chatId) ? "queued" : "started";
       confirmationDecisions.set(chatId, id, "sending");
@@ -2489,6 +2539,10 @@ app.post("/api/chats/:id/prompt", requireControlAuth, async (req, res) => {
     // Reserve threads held by Codex clients outside this Remote before deciding
     // whether the new prompt can start or must remain safely queued.
     await runner.refreshExternalActivity(true);
+    if (taskWriteReserved(chat.projectPath)) {
+      res.status(409).json({ok:false,message:"A tracked task owns this project workspace. Wait or use its exact task controls."});
+      return;
+    }
     const disposition = runner.willQueueBehindExistingJob(chatId) ? "queued" : "started";
     const job = runner.enqueue({
       clientRequestId: clientRequestId || undefined,
@@ -2564,6 +2618,10 @@ app.post("/api/chats/:id/steer", requireControlAuth, async (req, res) => {
     const existing = clientRequestId ? runner.jobForClientRequest(chatId, clientRequestId) : undefined;
     if (!existing && !runner.hasNativeRunningJob(chatId)) {
       res.status(409).json({ ok: false, message: "No native active turn is available to steer. The prompt was not sent." });
+      return;
+    }
+    if (!existing && taskWriteReserved(chat.projectPath)) {
+      res.status(409).json({ok:false,message:"A tracked task owns this project. Use its exact task steering control."});
       return;
     }
     const job = existing ?? runner.enqueue({

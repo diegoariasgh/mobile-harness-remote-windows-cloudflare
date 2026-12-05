@@ -31,7 +31,7 @@ if (!/autoCapitalize="sentences"/.test(source) || !/autoCorrect="on"/.test(sourc
   failures.push("The native composer must retain device capitalization and autocorrect semantics.");
 }
 
-if (!/onInput=\{\(event\) => \{\s*commitComposerEditorState\(event\.currentTarget\);\s*\}\}/.test(source)) {
+if (!/onInput=\{\(event\) => \{\s*if \(!composerComposingRef\.current\) commitComposerEditorState\(event\.currentTarget\);\s*\}\}/.test(source)) {
   failures.push("Native input must persist the active chat draft.");
 }
 
@@ -49,6 +49,15 @@ if (/data-custom-keyboard=|aria-controls=\{customKeyboardEnabled/.test(source)) 
 
 if (!/\.composer:focus-within/.test(styles)) {
   failures.push("Native focus must expand the mobile composer.");
+}
+
+if (!/onCompositionEnd=.{1,350}commitComposerEditorState/s.test(source) ||
+    !/event.nativeEvent.keyCode === 229/.test(source)) {
+  failures.push("IME text must commit after composition, and the IME Enter key must not send.");
+}
+if (!/sendingNowRef.current = true/.test(source) ||
+    !/priorSend\?\.id/.test(source)) {
+  failures.push("Prompt submission needs a synchronous send lock and a stable ambiguous retry ID.");
 }
 
 if (failures.length > 0) {
