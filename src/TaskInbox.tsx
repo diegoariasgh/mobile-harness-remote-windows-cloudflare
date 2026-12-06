@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { WorkTaskReceipt } from "./WorkSheet";
+import type { WorkReceiptSnapshot } from "./WorkSheet";
 
 type Settings = { model:string; reasoningEffort:string; speed:string };
 type Chat = { agent?: "codex" | "claude"; id:string; title:string; projectName:string; projectPath:string };
@@ -20,7 +20,7 @@ const message = (error:unknown) => error instanceof Error ? error.message : "Req
 export function TaskInbox(props:{
   api:Api; parent:string; chats:Chat[]; defaultSettings:Settings; capabilities:Capabilities;
   onOpen:(chat:string,job?:string)=>void;
-  onReceipts?:(receipts:WorkTaskReceipt[])=>void;
+  onReceipts?:(snapshot:WorkReceiptSnapshot)=>void;
   download:(url:string)=>Promise<Blob>;
 }) {
   const {api,parent} = props;
@@ -38,6 +38,8 @@ export function TaskInbox(props:{
   const [instruction,setInstruction] = useState("");
   const [control,setControl] = useState<{task:Task; action:"retry"|"cancel"|"close"}|null>(null);
   const sending = useRef(false);
+  const pollGeneration = useRef(0);
+  const [receiptFreshness, setReceiptFreshness] = useState<WorkReceiptSnapshot["freshness"]>("loading");
   const noteUnresolved = (value:string) => {
     setUnresolved(value);
     try { if (value) sessionStorage.setItem(unresolvedKey,value); else sessionStorage.removeItem(unresolvedKey); } catch {}
@@ -45,27 +47,45 @@ export function TaskInbox(props:{
   useEffect(()=>{
     const controller=new AbortController();
     const update=async ()=>{
+      if (sending.current) return;
+      const generation = ++pollGeneration.current;
+      if (!navigator.onLine) { setReceiptFreshness("stale"); return; }
+      const current = () => !controller.signal.aborted && generation === pollGeneration.current && !sending.current;
       try {
         const response=await api<{tasks:Task[]}>(endpoint,{signal:controller.signal});
-        if (!controller.signal.aborted && Array.isArray(response.tasks)) {
+        if (current() && Array.isArray(response.tasks)) {
           setAvailable(true);
+          setReceiptFreshness("current");
           setTasks(response.tasks);
           if (unresolved && response.tasks.some(task=>task.batch===unresolved)) {
             noteUnresolved("");
             setDrafts([]);
             setStatus("The reviewed batch is recorded.");
           }
-        }
+        } else if (current()) setReceiptFreshness("stale");
       } catch {
-        if (!controller.signal.aborted && unresolved) setStatus("Delivery unconfirmed. Keep this batch ID and check again when online.");
+        if (current()) setReceiptFreshness("stale");
+        if (current() && unresolved) setStatus("Delivery unconfirmed. Keep this batch ID and check again when online.");
       }
     };
     void update();
     const timer=window.setInterval(update,5000);
+    const offline = () => {
+      pollGeneration.current++;
+      setReceiptFreshness("stale");
+    };
     window.addEventListener("online",update);
-    return ()=>{controller.abort();window.clearInterval(timer);window.removeEventListener("online",update);};
+    window.addEventListener("offline",offline);
+    return ()=>{
+      controller.abort();
+      window.clearInterval(timer);
+      window.removeEventListener("online",update);
+      window.removeEventListener("offline",offline);
+    };
   },[api,unresolved]);
-  useEffect(() => { props.onReceipts?.(tasks); }, [props.onReceipts, tasks]);
+  useEffect(() => {
+    props.onReceipts?.({ receipts: tasks, freshness: receiptFreshness });
+  }, [props.onReceipts, tasks, receiptFreshness]);
   if (!available) return null;
   const patch = (id:string, value:Partial<Draft>) => setDrafts(rows=>rows.map(row=>row.id===id?{...row,...value}:row));
   const selectSettings = (row:Draft, model:string) => {
@@ -84,7 +104,7 @@ export function TaskInbox(props:{
     if (sending.current || unresolved || !batch) return;
     const reviewed=drafts.map(row=>({...row,projectPath:props.chats.find(chat=>chat.id===row.chatId)?.projectPath}));
     if (reviewed.some(row=>!row.projectPath || !row.prompt.trim())) {setStatus("Each task needs a prompt and an explicit worker destination.");return}
-    sending.current=true;
+    sending.current=true;pollGeneration.current++;
     setBusy(true);
     noteUnresolved(batch);
     try {
@@ -104,7 +124,7 @@ export function TaskInbox(props:{
   }
   async function action(task:Task, action:"cancel"|"retry"|"close") {
     if (sending.current) return;
-    sending.current=true;setBusy(true);
+    sending.current=true;pollGeneration.current++;setBusy(true);
     try {
       const result=await api<{task:Task}>(endpoint+"/"+task.id+"/action",json({action,requestId:task.requestId}));
       setTasks(previous=>previous.map(item=>item.id===task.id?result.task:item));
@@ -126,7 +146,7 @@ export function TaskInbox(props:{
   }
   async function sendSteering() {
     if (!steer || !instruction.trim() || sending.current) return;
-    sending.current=true;setBusy(true);
+    sending.current=true;pollGeneration.current++;setBusy(true);
     const task=steer;
     setSteer(null);
     const inputId=crypto.randomUUID();

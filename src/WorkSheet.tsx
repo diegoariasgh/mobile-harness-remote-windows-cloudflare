@@ -48,6 +48,38 @@ export type WorkTaskReceipt = {
   brief: { result: string; verification: string; blocker: string } | null;
 };
 
+export type WorkReceiptSnapshot = {
+  receipts: WorkTaskReceipt[];
+  freshness: "loading" | "current" | "stale";
+};
+
+function matchReceipt(job: WorkJob, receipts: WorkTaskReceipt[]) {
+  if (!job.clientRequestId) return undefined;
+  const matches = receipts.filter(receipt => receipt.jobId === job.id &&
+    receipt.chatId === job.chatId && receipt.requestId === job.clientRequestId);
+  const first = matches[0];
+  // Identical repeats are harmless. Conflicting records for one attempt
+  // cannot verify a result until the authoritative snapshot reconciles.
+  return first && matches.every(receipt => receipt.id === first.id &&
+    receipt.status === first.status && receipt.brief?.result === first.brief?.result &&
+    receipt.brief?.verification === first.brief?.verification && receipt.brief?.blocker === first.brief?.blocker)
+    ? first : undefined;
+}
+
+function WorkLink({ chat, job, onOpen, children }: {
+  chat: string;
+  job?: string;
+  onOpen: () => void;
+  children: React.ReactNode;
+}) {
+  const href = `/?chat=${encodeURIComponent(chat)}${job ? `&job=${encodeURIComponent(job)}` : ""}`;
+  return <a href={href} onClick={event => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    onOpen();
+  }}>{children}</a>;
+}
+
 function WorkTime({ value }: { value?: string }) {
   return value && Number.isFinite(Date.parse(value))
     ? <time dateTime={value}>{new Date(value).toLocaleString()}</time>
@@ -56,7 +88,7 @@ function WorkTime({ value }: { value?: string }) {
 
 export function WorkSheet(props: {
   jobs: WorkJob[];
-  dispatch?: (onReceipts: (receipts: WorkTaskReceipt[]) => void) => React.ReactNode;
+  dispatch?: (onReceipts: (snapshot: WorkReceiptSnapshot) => void) => React.ReactNode;
   inputs: WorkInput[];
   chats: Map<string, WorkChat>;
   recents: string[];
@@ -67,8 +99,9 @@ export function WorkSheet(props: {
   onReview: (input: WorkInput) => void;
   onRefresh: () => void;
   label: (jobId: string) => string;
+  pushStatus: (job: WorkJob) => string;
 }) {
-  const [receipts, setReceipts] = useState<WorkTaskReceipt[]>([]);
+  const [snapshot, setSnapshot] = useState<WorkReceiptSnapshot>({ receipts: [], freshness: "loading" });
   const dialog = useRef<HTMLDialogElement>(null);
   const target = useRef<HTMLLIElement>(null);
   useEffect(() => {
@@ -81,12 +114,13 @@ export function WorkSheet(props: {
     if (focused && target.current) target.current.scrollIntoView({ block: "nearest" });
   }, [focused, props.focusJob]);
 
-  const receiptsByJob = new Map((props.dispatch ? receipts : []).map(receipt => [receipt.jobId, receipt]));
   const tracked = props.jobs.map(job => {
-    const receipt = receiptsByJob.get(job.id);
-    // A previous attempt or a job in another chat cannot verify this result.
-    return { job, receipt: receipt && receipt.chatId === job.chatId &&
-      receipt.requestId === job.clientRequestId ? receipt : undefined };
+    const receipt = props.dispatch ? matchReceipt(job, snapshot.receipts) : undefined;
+    const brief = job.status === "completed" ? receipt?.brief : null;
+    const confirmed = Boolean(brief && receipt?.status === "completed");
+    const awaiting = job.status === "completed" && !brief &&
+      (receipt?.status === "result-pending" || job.clientRequestId?.startsWith("dispatch:") === true);
+    return { job, receipt, brief, confirmed, awaiting };
   });
   const blocked = tracked.filter(({ job, receipt }) =>
     receipt?.status === "needs-input" &&
@@ -110,9 +144,7 @@ export function WorkSheet(props: {
   );
 
   const jobRows = (items: typeof tracked, empty: string, tone: string) => items.length ? (
-    <ul className="work-cards">{items.map(({ job, receipt }) => {
-      const confirmed = job.status === "completed" && receipt?.status === "completed" && receipt.brief;
-      const awaiting = job.status === "completed" && receipt?.status === "result-pending";
+    <ul className="work-cards">{items.map(({ job, receipt, brief, confirmed, awaiting }) => {
       const needsInput = tone === "needs";
       const action = confirmed ? "Open result" : awaiting ? "Check status" :
         needsInput ? "Open worker" : job.status === "running" ? "View progress" :
@@ -127,19 +159,21 @@ export function WorkSheet(props: {
             <span className="work-pill">{needsInput ? "Needs input" : label}</span>
           </div>
           {metadata(job.chatId, job.finishedAt ?? job.startedAt ?? job.createdAt, job.projectPath)}
-          {confirmed ? <div className="work-brief">
-            <strong>Verified worker receipt</strong>
-            <p>{confirmed.result}</p>
-            <p>Worker verification: {confirmed.verification}</p>
+          {brief ? <div className="work-brief">
+            <strong>{confirmed ? "Verified worker receipt" : "Matched worker brief"}</strong>
+            <p>{brief.result}</p>
+            <p>Worker verification: {brief.verification}</p>
+            {brief.blocker && <p>Blocker: {brief.blocker}</p>}
           </div> : awaiting ? <p>Worker brief pending verification.</p> :
-            needsInput ? <p>{receipt?.brief?.blocker || receipt?.reason}</p> :
+            needsInput ? <p>{receipt?.reason}</p> :
             job.notificationSummary ? <p>{job.notificationSummary}</p> : null}
           {needsInput && <p>Runner status: {label}</p>}
+          {(receipt || awaiting) && <p className="work-meta">{props.pushStatus(job)}</p>}
           <details><summary>{receipt ? "Task and job receipt" : "Job receipt"}</summary>
             {receipt && <div>Task <code>{receipt.id}</code></div>}
             <div>Chat <code>{job.chatId}</code></div>
             <div>Job <code>{job.id}</code></div>
-            <a href={`/?chat=${encodeURIComponent(job.chatId)}&job=${encodeURIComponent(job.id)}`}>Exact job link</a>
+            <WorkLink chat={job.chatId} job={job.id} onOpen={() => props.onOpen(job.chatId, job.id)}>Exact job link</WorkLink>
             {job.clientRequestId && <div>Request <code>{job.clientRequestId}</code></div>}
           </details>
         </div>
@@ -149,6 +183,29 @@ export function WorkSheet(props: {
       </li>;
     })}</ul>
   ) : empty ? <p className="work-empty">{empty}</p> : null;
+
+  const today = new Date();
+  const day = today.toDateString();
+  const completedToday = recent.filter(({ job, confirmed }) =>
+    confirmed && job.finishedAt && new Date(job.finishedAt).toDateString() === day);
+  const awaitingBrief = recent.filter(({ awaiting }) => awaiting);
+  const briefGroups = [
+    { label: "Decisions needed", rows: props.inputs.map(input => ({
+      key: input.id, title: input.summary, chat: input.cid, job: undefined, open: () => props.onReview(input),
+    })) },
+    ...[
+      { label: "Verified completions today", items: completedToday },
+      { label: "Blockers", items: [...blocked, ...recent.filter(({ brief, receipt }) =>
+        receipt?.status === "failed" && Boolean(brief?.blocker))] },
+      { label: "Awaiting worker brief", items: awaitingBrief },
+    ].map(({ label, items }) => ({
+      label,
+      rows: items.map(({ job, brief }) => ({
+        key: job.id, title: (label === "Blockers" ? brief?.blocker : brief?.result) || job.promptPreview || name(job.chatId),
+        chat: job.chatId, job: job.id, open: () => props.onOpen(job.chatId, job.id),
+      })),
+    })),
+  ];
 
   return <dialog ref={dialog} className="work-sheet" aria-labelledby="work-heading"
     onCancel={event => {event.preventDefault(); props.onClose();}}>
@@ -167,6 +224,23 @@ export function WorkSheet(props: {
           heading?.focus({ preventScroll: true });
           heading?.scrollIntoView({ block: "start" });
         }}><strong>{item.count}</strong><span>{item.label}</span></a>)}</nav>
+    {props.dispatch && snapshot.freshness !== "current" && <p role="status">
+      {snapshot.freshness === "loading" ? "Checking worker receipts…" : "Worker receipts may be stale · showing last known state"}
+    </p>}
+    <section className="work-daily" aria-labelledby="work-daily-heading">
+      <h3 id="work-daily-heading">Daily Brief</h3>
+      <p>{today.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" })} · From visible jobs and receipts</p>
+      {briefGroups.every(group => !group.rows.length) ? <p>
+        {props.dispatch && snapshot.freshness !== "current" ? "The latest brief is unavailable." : "No decisions, blockers, verified completions, or outstanding briefs in the available history."}
+      </p> : briefGroups.filter(group => group.rows.length).map(group => <div key={group.label}>
+        <h4>{group.label} <span>{group.rows.length}</span></h4>
+        <ul>{group.rows.slice(0, 3).map(row => <li key={row.key}>
+          <WorkLink chat={row.chat} job={row.job} onOpen={row.open}>{row.title}</WorkLink>
+          <span>{props.chats.get(row.chat)?.projectName ?? "Project unavailable"} · {name(row.chat)}</span>
+        </li>)}</ul>
+        {group.rows.length > 3 && <p>Showing 3 of {group.rows.length}. See the Work sections below.</p>}
+      </div>)}
+    </section>
     {props.focusJob && !focused && <p>This job is outside the available history or still loading. Its chat is selected.</p>}
     <section><h3 id="work-needs" tabIndex={-1}>Needs your input</h3>
       {props.inputs.length > 0 && <ul className="work-cards">{props.inputs.map(item =>
@@ -190,7 +264,7 @@ export function WorkSheet(props: {
       <p>Runner completion and verified worker receipts are shown separately.</p>
       {jobRows(visibleRecent, "No finished or interrupted jobs in the available history.", "recent")}
     </section>
-    {props.dispatch?.(setReceipts)}
+    {props.dispatch?.(setSnapshot)}
     {props.recents.length > 0 && <section><h3>Recent chats</h3><ul>{props.recents.map(id =>
       <li key={id}><button type="button" onClick={() => props.onOpen(id)}>
         <strong>{name(id)}</strong><span>{props.chats.get(id)?.projectName}</span>
