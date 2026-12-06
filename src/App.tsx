@@ -203,6 +203,7 @@ type CodexRunSettingsOptions = {
 };
 
 type BridgeEvent = {
+  createdAt?: string;
   type: "action" | "error" | "status";
   message: string;
   detail?: {
@@ -212,6 +213,8 @@ type BridgeEvent = {
     status?: string;
     chat?: ChatDetail;
     job?: CodexRunJob;
+    jobId?: string;
+    result?: { sent?: number };
   };
 };
 
@@ -3888,6 +3891,7 @@ export function App() {
   const [workOpen, setWorkOpen] = useState(() => !isControlRoomTile && Boolean(controlRoomParams.get("job")));
   const [workJob, setWorkJob] = useState(() => controlRoomParams.get("job"));
   const [workReview, setWorkReview] = useState<WorkInput | null>(null);
+  const [workPush, setWorkPush] = useState<Record<string, { chatId: string; at: number; accepted: boolean }>>({});
   const [workInputs, setWorkInputs] = useState<WorkInput[]>([]);
   const [workFreshness, setWorkFreshness] = useState("Checking server…");
   const [recentChatIds, setRecentChatIds] = useState<string[]>(() => {
@@ -6607,7 +6611,7 @@ export function App() {
     setChatActionError("");
   }
 
-  function selectChat(chatId: string, options: { fromNotification?: boolean; history?: boolean; jobId?: string } = {}) {
+  function selectChat(chatId: string, options: { fromNotification?: boolean; fromWork?: boolean; history?: boolean; jobId?: string } = {}) {
     if (state?.access.mode === "single-chat" && state.access.chatId !== chatId) return;
     setWorkReview(null);
     if (!options.fromNotification) {
@@ -6625,6 +6629,7 @@ export function App() {
       url.searchParams.set("chat", chatId);
       if (options.jobId) url.searchParams.set("job", options.jobId);
       else url.searchParams.delete("job");
+      const navigationState = { ...window.history.state, workJobInChat: Boolean(options.fromWork && options.jobId) };
       if (url.href !== window.location.href) {
         if (!options.fromNotification && !new URL(window.location.href).searchParams.has("chat")) {
           const previous = selectedChatIdRef.current;
@@ -6634,8 +6639,10 @@ export function App() {
             window.history.replaceState(window.history.state, "", previousUrl);
           }
         }
-        if (options.fromNotification) window.history.replaceState(window.history.state, "", url);
-        else window.history.pushState(window.history.state, "", url);
+        if (options.fromNotification) window.history.replaceState(navigationState, "", url);
+        else window.history.pushState(navigationState, "", url);
+      } else if (options.fromWork || options.fromNotification) {
+        window.history.replaceState(navigationState, "", url);
       }
     }
     setWorkJob(options.jobId ?? null);
@@ -6671,12 +6678,12 @@ export function App() {
   selectChatRef.current = selectChat;
   useEffect(() => {
     if (isControlRoomTile) return;
-    const restore = () => {
+    const restore = (event: PopStateEvent) => {
       const params = new URL(window.location.href).searchParams;
       const chat = params.get("chat") ?? readStoredSelectedChatId();
       const job = params.get("job") ?? undefined;
       if (chat) selectChatRef.current(chat, { history: true, jobId: job });
-      setWorkOpen(Boolean(job));
+      setWorkOpen(Boolean(job && !event.state?.workJobInChat));
     };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
@@ -7366,6 +7373,19 @@ export function App() {
 
         if (payload.state) {
           setState(payload.state);
+        }
+
+        const push = payload.event?.detail;
+        if ((push?.action === "push-job-notification" || push?.action === "push-job-notification-failed") &&
+            push.chatId && push.jobId) {
+          const { chatId, jobId } = push;
+          const at = Date.parse(payload.event?.createdAt ?? "");
+          const accepted = (push.result?.sent ?? 0) > 0;
+          if (Number.isFinite(at)) setWorkPush(current => {
+            if ((current[jobId]?.at ?? -Infinity) >= at) return current;
+            return Object.fromEntries([...Object.entries(current).filter(([id]) => id !== jobId).slice(-99),
+              [jobId, { chatId, at, accepted }]]);
+          });
         }
 
         const job = payload.event?.detail?.job;
@@ -9940,11 +9960,15 @@ export function App() {
           .sort((a,b) => (b.finishedAt ?? b.startedAt ?? b.createdAt).localeCompare(a.finishedAt ?? a.startedAt ?? a.createdAt));
         const openWorkChat = (id:string, jobId?:string) => {
           const alreadySelected = id === selectedChatIdRef.current;
-          selectChat(id, { jobId });
+          selectChat(id, { jobId, fromWork: true });
           setWorkOpen(false);
           if (alreadySelected) void loadChatDetail(id, true);
         };
-        return <WorkSheet jobs={jobs} dispatch={!scope && selectedChatId && state.runner.settingsOptions
+        return <WorkSheet jobs={jobs} pushStatus={job => {
+          const push = workPush[job.id];
+          if (push?.chatId !== job.chatId) return "Push status unavailable.";
+          return push.accepted ? "Push accepted by a provider · device delivery unconfirmed." : "No push acceptance reported.";
+        }} dispatch={!scope && selectedChatId && state.runner.settingsOptions
           ? onReceipts => <TaskInbox key={selectedChatId} api={apiFetch} parent={selectedChatId} chats={[...chatSummaryById.values()]}
               onReceipts={onReceipts}
               defaultSettings={state.runner.settings} capabilities={state.runner.settingsOptions.modelCapabilities ?? {}}
