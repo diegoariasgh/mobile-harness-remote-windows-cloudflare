@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { WorkTaskReceipt } from "./WorkSheet";
 
 type Settings = { model:string; reasoningEffort:string; speed:string };
 type Chat = { agent?: "codex" | "claude"; id:string; title:string; projectName:string; projectPath:string };
@@ -19,6 +20,7 @@ const message = (error:unknown) => error instanceof Error ? error.message : "Req
 export function TaskInbox(props:{
   api:Api; parent:string; chats:Chat[]; defaultSettings:Settings; capabilities:Capabilities;
   onOpen:(chat:string,job?:string)=>void;
+  onReceipts?:(receipts:WorkTaskReceipt[])=>void;
   download:(url:string)=>Promise<Blob>;
 }) {
   const {api,parent} = props;
@@ -63,6 +65,7 @@ export function TaskInbox(props:{
     window.addEventListener("online",update);
     return ()=>{controller.abort();window.clearInterval(timer);window.removeEventListener("online",update);};
   },[api,unresolved]);
+  useEffect(() => { props.onReceipts?.(tasks); }, [props.onReceipts, tasks]);
   if (!available) return null;
   const patch = (id:string, value:Partial<Draft>) => setDrafts(rows=>rows.map(row=>row.id===id?{...row,...value}:row));
   const selectSettings = (row:Draft, model:string) => {
