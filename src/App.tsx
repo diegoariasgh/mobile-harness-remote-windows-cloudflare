@@ -3887,6 +3887,7 @@ export function App() {
   const [selectedChatId, setSelectedChatId] = useState<string | null>(initialChatSelection.id);
   const [workOpen, setWorkOpen] = useState(() => !isControlRoomTile && Boolean(controlRoomParams.get("job")));
   const [workJob, setWorkJob] = useState(() => controlRoomParams.get("job"));
+  const [workReview, setWorkReview] = useState<WorkInput | null>(null);
   const [workInputs, setWorkInputs] = useState<WorkInput[]>([]);
   const [workFreshness, setWorkFreshness] = useState("Checking server…");
   const [recentChatIds, setRecentChatIds] = useState<string[]>(() => {
@@ -4932,6 +4933,16 @@ export function App() {
     },
     [authHeaders]
   );
+  useEffect(() => {
+    if (!workReview || workOpen || selectedChat?.id !== workReview.cid ||
+        selectedChat.pendingConfirmation?.id !== workReview.id) return;
+    const approval = document.getElementById("pending-chat-confirmation");
+    if (approval) {
+      approval.focus();
+      setWorkReview(null);
+    }
+  }, [selectedChat, workOpen, workReview]);
+
   const refreshWork = useCallback(async (signal?: AbortSignal) => {
     if (!authenticated || !state?.access) return;
     try {
@@ -6598,6 +6609,7 @@ export function App() {
 
   function selectChat(chatId: string, options: { fromNotification?: boolean; history?: boolean; jobId?: string } = {}) {
     if (state?.access.mode === "single-chat" && state.access.chatId !== chatId) return;
+    setWorkReview(null);
     if (!options.fromNotification) {
       notificationChatRef.current = null;
       clearNotificationTarget(localStorage);
@@ -9362,7 +9374,10 @@ export function App() {
           </div>
           {!isControlRoomTile && state?.access && <WorkTrigger
             pending={singleChatAccess ? Number(Boolean(selectedChat?.pendingConfirmation)) : workInputs.length}
-            active={state.runner.activeJobs + state.runner.queuedJobs}
+            active={state.access.mode === "single-chat"
+              ? selectedJobs.filter(job => isActiveJob(job) && !job.activityUnverified &&
+                  (state.access?.mode !== "single-chat" || !state.access.visibleAfter || job.createdAt >= state.access.visibleAfter)).length
+              : state.runner.activeJobs + state.runner.queuedJobs}
             open={workOpen}
             onOpen={() => setWorkOpen(true)}
           />}
@@ -9930,19 +9945,24 @@ export function App() {
           if (alreadySelected) void loadChatDetail(id, true);
         };
         return <WorkSheet jobs={jobs} dispatch={!scope && selectedChatId && state.runner.settingsOptions
-          ? <TaskInbox key={selectedChatId} api={apiFetch} parent={selectedChatId} chats={[...chatSummaryById.values()]}
+          ? onReceipts => <TaskInbox key={selectedChatId} api={apiFetch} parent={selectedChatId} chats={[...chatSummaryById.values()]}
+              onReceipts={onReceipts}
               defaultSettings={state.runner.settings} capabilities={state.runner.settingsOptions.modelCapabilities ?? {}}
               onOpen={openWorkChat} download={async url => {
                 const response=await fetch(url,{headers:authHeaders});
                 if (!response.ok) throw Error("This task artifact is unavailable.");
                 return response.blob();
-              }} /> : null} inputs={scope
+              }} /> : undefined} inputs={scope
           ? selectedChat && selectedChat.id === scope.chatId && selectedChat.pendingConfirmation
             ? [{ ...selectedChat.pendingConfirmation, cid: selectedChat.id }] : []
           : workInputs} chats={chatSummaryById} recents={recentChatIds.filter(id => chatSummaryById.has(id) && (!scope || id === scope.chatId))}
           focusJob={workJob && jobs.some(job => job.id === workJob && job.chatId !== selectedChatId) ? null : workJob} freshness={workFreshness} onRefresh={() => void refreshWork()}
           label={id => jobStatusLabel(jobs.find(job => job.id === id)!)}
-          onClose={() => setWorkOpen(false)} onOpen={openWorkChat} />;
+          onClose={() => setWorkOpen(false)} onOpen={openWorkChat}
+          onReview={input => {
+            openWorkChat(input.cid);
+            setWorkReview(input);
+          }} />;
       })()}
       <RunBoard open={runBoardOpen} jobs={activeRunJobs} chatById={chatSummaryById} nowMs={durationNow} onClose={closeRunBoard} />
     </main>

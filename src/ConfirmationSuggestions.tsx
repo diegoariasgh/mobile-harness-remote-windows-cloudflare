@@ -21,7 +21,8 @@ export function ConfirmationSuggestions({ request, chatId, disabled, onAccept, o
     try { localStorage.setItem(key, "1"); } catch { /* Server persists the decision too. */ }
   }
   if (hidden) return null;
-  return <div className="confirmation-suggestions" aria-label="Worker requests confirmation">
+  return <div id="pending-chat-confirmation" className="confirmation-suggestions" role="group" tabIndex={-1}
+    aria-label={`Worker requests confirmation: ${request.summary}`}>
     <div className="confirmation-actions" title={request.summary}>
       <button type="button" disabled={disabled || busy} onClick={async () => {
         if (inFlight.current) return;
