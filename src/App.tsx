@@ -9964,7 +9964,7 @@ export function App() {
           setWorkOpen(false);
           if (alreadySelected) void loadChatDetail(id, true);
         };
-        return <WorkSheet jobs={jobs} pushStatus={job => {
+        return <WorkSheet jobs={jobs} priorityParentChatId={!scope ? selectedChatId ?? undefined : undefined} pushStatus={job => {
           const push = workPush[job.id];
           if (push?.chatId !== job.chatId) return "Push status unavailable.";
           return push.accepted ? "Push accepted by a provider · device delivery unconfirmed." : "No push acceptance reported.";
