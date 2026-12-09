@@ -5522,3 +5522,10 @@ p {
   padding: .3rem 0;
 }
 .work-daily li a { padding-block: .35rem; overflow-wrap: anywhere; }
+
+
+.work-sheet .work-priority { margin: .85rem 0 0; }
+.work-priority summary { min-height: 44px; align-content: center; font-weight: 700; }
+.work-priority summary span { margin-inline-start: .4rem; color: #a9cbff; font-weight: 500; }
+.work-sheet .work-priority section { margin-top: .65rem; }
+.work-sheet .work-priority li { border-top: 1px solid #404f62; }

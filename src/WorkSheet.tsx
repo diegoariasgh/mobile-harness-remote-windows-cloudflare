@@ -1,11 +1,12 @@
 import { Inbox, CircleAlert, Activity, CheckCircle2, ArrowUpRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { rankWorkPriority } from "./workPriority";
 
 export type WorkInput = { id: string; cid: string; summary: string; createdAt?: string };
 export type WorkChat = { id: string; title: string; projectName: string; updatedAt?: string };
 export type WorkJob = {
   id: string; chatId: string; projectPath: string; status: string; promptPreview: string;
-  clientRequestId?: string; finishedAt?: string; startedAt?: string; createdAt: string;
+  clientRequestId?: string; notBefore?: string; finishedAt?: string; startedAt?: string; createdAt: string;
   notificationSummary?: string; activityUnverified?: boolean;
 };
 
@@ -40,6 +41,8 @@ export function WorkTrigger(props: { pending: number; active: number; open: bool
 
 export type WorkTaskReceipt = {
   id: string;
+  parent: string;
+  dependsOn?: string[];
   chatId: string;
   requestId: string;
   jobId: string | null;
@@ -93,6 +96,7 @@ export function WorkSheet(props: {
   chats: Map<string, WorkChat>;
   recents: string[];
   focusJob: string | null;
+  priorityParentChatId?: string;
   freshness: string;
   onClose: () => void;
   onOpen: (chat: string, job?: string) => void;
@@ -122,6 +126,10 @@ export function WorkSheet(props: {
       (receipt?.status === "result-pending" || job.clientRequestId?.startsWith("dispatch:") === true);
     return { job, receipt, brief, confirmed, awaiting };
   });
+  const priority = rankWorkPriority(
+    props.chats, props.inputs, tracked, props.dispatch ? snapshot.receipts : [], props.priorityParentChatId,
+  );
+  const priorityCount = priority.reduce((count, lane) => count + lane.rows.length, 0);
   const blocked = tracked.filter(({ job, receipt }) =>
     receipt?.status === "needs-input" &&
     (job.id === props.focusJob || Boolean(receipt.brief) || !props.inputs.some(input => input.cid === job.chatId)));
@@ -227,6 +235,24 @@ export function WorkSheet(props: {
     {props.dispatch && snapshot.freshness !== "current" && <p role="status">
       {snapshot.freshness === "loading" ? "Checking worker receipts…" : "Worker receipts may be stale · showing last known state"}
     </p>}
+    <details className="work-daily work-priority">
+      <summary>Priority queue <span>{priorityCount} items</span></summary>
+      <p>Visible Work only. Within each lane, tracked dependencies come first, then oldest known receipt. Deadline and confidence are unknown.</p>
+      {priority.map(({ lane, title, rows }) => <section key={lane}>
+        <h4>{title} <span>{rows.length}</span></h4>
+        {!rows.length ? <p>{lane === "routine" ? "No routine schedule receipts are available." : "No visible items."}</p> :
+          <ul>{rows.map(row => <li key={row.key}>
+            <WorkLink chat={row.chat.id} job={row.jobId} onOpen={() => row.input
+              ? props.onReview(row.input) : props.onOpen(row.chat.id, row.jobId)}>{row.title}</WorkLink>
+            <span>{row.chat.projectName} · {row.chat.title}</span>
+            <span>Urgency: Unknown · Importance: {row.dependencyCount
+              ? `${row.dependencyCount} dependent ${row.dependencyCount === 1 ? "task" : "tasks"}`
+              : "Unknown"}</span>
+            <span>Why ranked: {row.reason} {row.since && Number.isFinite(Date.parse(row.since))
+              ? <>Receipt time: <WorkTime value={row.since} />.</> : "Receipt time unavailable."}</span>
+          </li>)}</ul>}
+      </section>)}
+    </details>
     <section className="work-daily" aria-labelledby="work-daily-heading">
       <h3 id="work-daily-heading">Daily Brief</h3>
       <p>{today.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" })} · From visible jobs and receipts</p>
